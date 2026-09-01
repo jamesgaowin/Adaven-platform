@@ -97,7 +97,10 @@ export default function CatalogScreen() {
         />
       }
     >
-      <Text style={styles.subtitle}>Manage your catalog: name, description, and publish status. SKUs have no item checklist.</Text>
+      <Text style={styles.subtitle}>
+        Manage product SKUs: name, description, and publish status. Published SKUs attach to the default store poster
+        and can be added to custom posters in Marketing.
+      </Text>
       {loading ? (
         <ActivityIndicator size="large" color="#6C5CE7" style={styles.loader} />
       ) : (
