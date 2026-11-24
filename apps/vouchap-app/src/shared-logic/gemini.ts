@@ -1592,13 +1592,26 @@ export async function recognizeReceiptFromText(text: string): Promise<GeminiRece
   const daysBack = dow === 5 ? 7 : dow < 5 ? dow + 2 : 1;
   const lastFridayStr = getLocalDateString(new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysBack));
 
+  let historySnippet = '';
+  try {
+    const { buildHistoryContextSnippetForPrompt, detectReuseIntent } = await import('./expense-history-reuse');
+    if (detectReuseIntent(text).isReuse) {
+      const user = await (await import('./auth')).getCurrentUser(true);
+      const spaceId = user?.currentSpaceId || user?.spaceId || '';
+      if (spaceId) historySnippet = await buildHistoryContextSnippetForPrompt(spaceId, 6);
+    }
+  } catch {
+    /* optional enrichment */
+  }
+
   const prompt = `Extract receipt/purchase from text. Return ONLY valid JSON, no markdown.
 
 Rules: Gibberish/no real content → confidence 0.1, supplierName "Unknown", totalAmount 0, items []. For supplierName, categoryName, attributionName, paymentAccountName: pick from injected lists if match, else return new value (will create). For categoryName/attributionName, prioritize semantic fit, not list position/frequency (frequency is only weak tie-breaker). Choose categoryName/attributionName by combining each line's "name" and "itemAlias": if "name" is SKU/code-like and itemAlias is clearer, rely more on itemAlias meaning. Also use receipt-level context (entity/supplier identity, merchant type, header keywords, tax jurisdiction, account/payment hints, and basket pattern across lines) to disambiguate. Prefer provided customer options whenever semantically close; create new only when no option fits. Dates YYYY-MM-DD; categoryName and attributionName from lists. Relative: today=${today}, yesterday=day before ${today}, 上周五/last Friday=${lastFridayStr}. Ambiguous dates → closest to ${today}; year missing → ${currentYear} or ${currentYear - 1}.
 Items: at least one. ${RECEIPT_JSON_ITEMS_RULE} Example item: ${JSON.stringify(RECEIPT_JSON_ITEMS_EXAMPLE)}. Infer single item from total if needed.
+When the user says to reuse last month / last time / 跟上月一样: copy amount and payment account from the Recent confirmed expenses list below when a clear match exists — do NOT invent amounts.
 
 Data: today=${today}, 上周五=${lastFridayStr}. Suppliers [${supplierList || 'None'}]. Currencies [${currencyList}], default ${defaultCurrency}. Accounts [${paymentAccountList || 'None'}]. Categories [${categoryList}]. Attributions [${attributionNamesCsv}], default "Personal".
-
+${historySnippet ? `\n${historySnippet}\n` : ''}
 Do NOT put GST/HST/PST/QST/RST/VAT sales-tax lines in items; put total tax in "tax". When multiple tax components are stated, add taxBreakdown: array of { code, label, rateLabel?, amount } (omit or [] if only one total). Items = products/services only.
 
 Output JSON keys: supplierName, date, totalAmount, currency, currencyPrintedOnReceipt (boolean, see image rules), tax (total sales tax), taxBreakdown (optional array), paymentAccountName (optional), paymentCardLastFour (optional, 4-digit string when card last-4 is in text; else omit or null), items (array of { name, itemAlias (required when name is code-like), categoryName, attributionName, price }), dataConsistency{itemsSum,itemsSumMatchesTotal,missingItems,consistencyComment}, confidence(0-1).
@@ -1801,6 +1814,41 @@ User text:
 }
 
 // 从音频识别小票内容
+/**
+ * Short transcription for history-reuse intent (P1). Returns plain utterance text only.
+ */
+export async function transcribeAudioUtterance(audioUri: string): Promise<string> {
+  const currentApiKey = getCurrentGeminiApiKey();
+  const currentGenAI = new GoogleGenerativeAI(currentApiKey);
+  const audioBase64 = await FileSystem.readAsStringAsync(audioUri, {
+    encoding: FileSystem.EncodingType.Base64,
+  });
+  const mimeType = 'audio/m4a';
+  const prompt =
+    'Transcribe the spoken words into plain text (English or Chinese). Return ONLY the transcript, no JSON, no commentary.';
+  const modelsToTry = await resolveModelsToTryOrder({
+    promptTextLength: prompt.length,
+    inlineBase64Length: audioBase64.length,
+    mimeType,
+  });
+  let lastError: Error | null = null;
+  for (const modelName of modelsToTry) {
+    try {
+      const model = currentGenAI.getGenerativeModel({ model: modelName });
+      const result = await model.generateContent([
+        { inlineData: { data: audioBase64, mimeType } },
+        prompt,
+      ]);
+      const text = (await result.response).text()?.trim() || '';
+      if (text) return text.replace(/^["']|["']$/g, '').trim();
+    } catch (e) {
+      lastError = e instanceof Error ? e : new Error(String(e));
+    }
+  }
+  if (lastError) console.warn('[transcribeAudioUtterance]', lastError.message);
+  return '';
+}
+
 export async function recognizeReceiptFromAudio(audioUri: string): Promise<GeminiReceiptResult> {
   // 重新获取 API Key（确保使用最新的值）
   const currentApiKey = getCurrentGeminiApiKey();
@@ -3098,4 +3146,113 @@ ${OUTBOUND_JSON_EXAMPLE(today)}`;
     }
   }
   throw lastError || new Error('All models failed');
+}
+
+
+/** Candidate row for grounded expense selection (amounts already in DB — model must not invent). */
+export type GroundedExpenseCandidateInput = {
+  id: string;
+  date: string;
+  payee: string;
+  items: string;
+  amount: number;
+  currency: string;
+  account: string;
+};
+
+export type GroundedExpenseModelDecision = {
+  decision: 'reuse' | 'ambiguous' | 'new';
+  baseReceiptId?: string | null;
+  candidateReceiptIds?: string[];
+  set?: { date?: string | null; currency?: string | null };
+  adjust?: {
+    totalAmount?: { op: 'add' | 'subtract' | 'set'; value: number } | null;
+  };
+  topicLabel?: string | null;
+  reason?: string | null;
+};
+
+/**
+ * LLM picks a prior receipt id (and optional amount/date patches).
+ * Must NOT invent absolute amounts unless op is "set" with an explicit full amount in the utterance.
+ */
+export async function selectGroundedExpenseDecision(
+  utterance: string,
+  candidates: GroundedExpenseCandidateInput[],
+  opts?: { today?: string }
+): Promise<GroundedExpenseModelDecision> {
+  if (!utterance.trim() || candidates.length === 0) {
+    return { decision: 'new', reason: 'No candidates' };
+  }
+
+  const currentApiKey = getCurrentGeminiApiKey();
+  const currentGenAI = new GoogleGenerativeAI(currentApiKey);
+  const today = opts?.today || getLocalDateString();
+
+  const catalog = candidates
+    .map(
+      (c) =>
+        `- id=${c.id} | date=${c.date} | payee=${c.payee || '?'} | items=${c.items || '-'} | amount=${c.currency || ''} ${Number(c.amount).toFixed(2)} | account=${c.account || '-'}`
+    )
+    .join('\n');
+
+  const prompt = `You ground a bookkeeping utterance to PRIOR confirmed expenses. Return ONLY JSON.
+
+Today: ${today}
+
+User utterance:
+"""${utterance.trim()}"""
+
+Candidate expenses (ground truth — copy numbers only via ops on these rows):
+${catalog}
+
+Rules:
+1. decision="reuse" when exactly one candidate is the clear base (e.g. rent / 房租 / same as last month / 涨价 referring to that bill). Set baseReceiptId to that id.
+2. decision="ambiguous" when 2+ candidates could match. List their ids in candidateReceiptIds (max 5). Still fill adjust/set if the utterance has relative changes.
+3. decision="new" only when the utterance is a brand-new purchase NOT based on any candidate (e.g. "coffee 5 dollars" with no history link).
+4. NEVER invent a final totalAmount number in the JSON. Use adjust.totalAmount:
+   - "跟上月一样" / same amount → omit adjust (clone base as-is) or op "set" only if user states a full absolute total.
+   - "涨100" / "increase by 100" / "+100 CAD" → {"op":"add","value":100}
+   - "降50" / "decrease by 50" → {"op":"subtract","value":50}
+   - "改成1649" / "amount is 1649" (absolute) → {"op":"set","value":1649}
+5. set.date: YYYY-MM-DD when user specifies a date (e.g. 12月1号). If year omitted, use a sensible year relative to today (${today}). Else omit.
+6. topicLabel: short label how the user referred to it (e.g. "房租", "rent").
+7. reason: brief English note.
+
+Output JSON keys: decision, baseReceiptId, candidateReceiptIds, set, adjust, topicLabel, reason.`;
+
+  const modelsToTry = await resolveModelsToTryOrder({ promptTextLength: prompt.length });
+  let lastError: Error | null = null;
+
+  for (const modelName of modelsToTry) {
+    try {
+      const model = currentGenAI.getGenerativeModel({ model: modelName });
+      const result = await model.generateContent(prompt);
+      const textResponse = result.response.text();
+      const jsonMatch = textResponse.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) throw new Error('No JSON in grounded expense response');
+      const parsed = JSON.parse(jsonMatch[0]) as GroundedExpenseModelDecision;
+      const decision = parsed.decision;
+      if (decision !== 'reuse' && decision !== 'ambiguous' && decision !== 'new') {
+        return { decision: 'new', reason: 'Invalid decision' };
+      }
+      return {
+        decision,
+        baseReceiptId: parsed.baseReceiptId || null,
+        candidateReceiptIds: Array.isArray(parsed.candidateReceiptIds)
+          ? parsed.candidateReceiptIds.map(String)
+          : [],
+        set: parsed.set || undefined,
+        adjust: parsed.adjust || undefined,
+        topicLabel: parsed.topicLabel || null,
+        reason: parsed.reason || null,
+      };
+    } catch (e) {
+      lastError = e instanceof Error ? e : new Error(String(e));
+      geminiDevLog('Grounded expense select failed for model', modelName, lastError.message);
+    }
+  }
+
+  console.warn('[grounded-expense] All models failed:', lastError?.message);
+  return { decision: 'new', reason: lastError?.message || 'Model failed' };
 }

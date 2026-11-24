@@ -1,0 +1,988 @@
+/**
+ * P0/P1: Reuse prior expenses from natural language
+ * ("rent, same amount and payment as last month").
+ *
+ * Intent → retrieve confirmed history (and optional patterns) → clone draft.
+ * Amounts/accounts always come from DB, never invented by the model.
+ */
+import { supabase } from './supabase';
+import { getCurrentUser } from './auth';
+import { getReceiptById, updateReceipt, saveReceipt } from './database';
+import { getLocalDateString } from './date-utils';
+import type { Receipt, ReceiptItem, ReceiptStatus } from './types';
+
+export type ReuseTimeRef =
+  | { type: 'previous_month' }
+  | { type: 'last' }
+  | { type: 'same_month_last_year' };
+
+export type ReuseField =
+  | 'totalAmount'
+  | 'accountId'
+  | 'items'
+  | 'category'
+  | 'supplier'
+  | 'currency'
+  | 'tax';
+
+export interface ReuseIntent {
+  isReuse: boolean;
+  payeeHint: string;
+  timeRef: ReuseTimeRef;
+  reuseFields: ReuseField[];
+  /** Raw leftover text for weak matching */
+  raw: string;
+}
+
+export interface PriorExpenseCandidate {
+  receiptId: string;
+  date: string;
+  supplierName: string;
+  totalAmount: number;
+  currency?: string;
+  accountId?: string;
+  accountName?: string;
+  score: number;
+  matchReason: string;
+  /** Pattern label when matched via expense_patterns */
+  patternLabel?: string;
+}
+
+/** Patches applied after cloning a prior receipt (amounts computed server-side). */
+export type ExpenseGroundingPatch = {
+  set?: { date?: string | null; currency?: string | null };
+  adjust?: {
+    totalAmount?: { op: 'add' | 'subtract' | 'set'; value: number } | null;
+  };
+  topicLabel?: string | null;
+};
+
+export type ReuseAttemptResult =
+  | { kind: 'none' }
+  | { kind: 'applied'; receipt: Receipt; sourceReceiptId: string; explanation: string; patch?: ExpenseGroundingPatch }
+  | {
+      kind: 'candidates';
+      intent: ReuseIntent;
+      candidates: PriorExpenseCandidate[];
+      explanation: string;
+      patch?: ExpenseGroundingPatch;
+    }
+  /** History-anchored utterance but no safe base — do NOT invent a $0 draft. */
+  | { kind: 'unresolved'; explanation: string };
+
+const DEFAULT_REUSE_FIELDS: ReuseField[] = [
+  'totalAmount',
+  'accountId',
+  'items',
+  'category',
+  'supplier',
+  'currency',
+  'tax',
+];
+
+/** English + Chinese cues that the user wants to copy a prior expense. */
+const REUSE_PHRASE_RE =
+  /(?:same\s+as\s+(?:last\s+month|before|previous|上次|上月)|same\s+(?:amount|payment|price|total|method|account|payee|everything|it).{0,48}as\s+(?:last\s+month|last\s+time|before|previous|上次|上月)|(?:跟上月|和上月|同上月|跟上次|和上次|照上次|按上月).{0,12}(?:一样|相同)|(?:一样的|相同的).{0,16}(?:金额|价钱|价格|支付|付款|方式|账户|帐户)|(?:金额|支付方式|付款方式|账户).{0,8}(?:跟上月|和上月|跟上次|一样)|as\s+usual|像以前一样|照旧|老样子|复用上[次月])/i;
+
+const PREV_MONTH_RE = /last\s+month|previous\s+month|上月|上个月|上一個月|上一个月/i;
+const LAST_YEAR_SAME_MONTH_RE = /last\s+year|去年同月|上年同月/i;
+const LAST_ONE_RE = /last\s+time|previous(?:\s+one)?|上次|上一次|最近一[次笔]/i;
+
+function normalizeHint(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/[，,。.!！？?、]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripReusePhrases(text: string): string {
+  // Keep topic words (房租 / rent / netflix…) — only strip reuse/time/field chatter.
+  return text
+    .replace(REUSE_PHRASE_RE, ' ')
+    .replace(PREV_MONTH_RE, ' ')
+    .replace(LAST_YEAR_SAME_MONTH_RE, ' ')
+    .replace(LAST_ONE_RE, ' ')
+    .replace(
+      /\b(amount|payment(?:\s+method)?|account|pay(?:ee)?|金额|支付方式|付款方式|支付|付款|账户|帐户|方式)\b/gi,
+      ' '
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Heuristic intent parser (no LLM). Returns isReuse=false when cues are absent.
+ */
+export function detectReuseIntent(text: string): ReuseIntent {
+  const raw = (text || '').trim();
+  if (!raw) {
+    return {
+      isReuse: false,
+      payeeHint: '',
+      timeRef: { type: 'last' },
+      reuseFields: [...DEFAULT_REUSE_FIELDS],
+      raw: '',
+    };
+  }
+
+  const isReuse = REUSE_PHRASE_RE.test(raw);
+  let timeRef: ReuseTimeRef = { type: 'last' };
+  if (LAST_YEAR_SAME_MONTH_RE.test(raw)) timeRef = { type: 'same_month_last_year' };
+  else if (PREV_MONTH_RE.test(raw) || /跟上月|和上月|同上月|按上月/.test(raw)) {
+    timeRef = { type: 'previous_month' };
+  } else if (LAST_ONE_RE.test(raw)) {
+    timeRef = { type: 'last' };
+  } else if (isReuse) {
+    // "same as usual" / 照旧 → prefer previous calendar month for recurring bills
+    timeRef = { type: 'previous_month' };
+  }
+
+  const reuseFields = [...DEFAULT_REUSE_FIELDS];
+  if (/金额|amount|价钱|价格/i.test(raw) && !/支付|付款|账户|account|payment/i.test(raw)) {
+    // keep all; phrase often implies both
+  }
+
+  const payeeHint = stripReusePhrases(raw);
+
+  return {
+    isReuse,
+    payeeHint,
+    timeRef,
+    reuseFields,
+    raw,
+  };
+}
+
+function monthBounds(year: number, monthIndex0: number): { start: string; end: string } {
+  const start = new Date(year, monthIndex0, 1);
+  const end = new Date(year, monthIndex0 + 1, 0);
+  return { start: getLocalDateString(start), end: getLocalDateString(end) };
+}
+
+function resolveTimeWindow(timeRef: ReuseTimeRef): { start?: string; end?: string; label: string } {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = now.getMonth();
+  if (timeRef.type === 'previous_month') {
+    const prev = m === 0 ? { y: y - 1, m: 11 } : { y, m: m - 1 };
+    const { start, end } = monthBounds(prev.y, prev.m);
+    return { start, end, label: `${prev.y}-${String(prev.m + 1).padStart(2, '0')}` };
+  }
+  if (timeRef.type === 'same_month_last_year') {
+    const { start, end } = monthBounds(y - 1, m);
+    return { start, end, label: `${y - 1}-${String(m + 1).padStart(2, '0')}` };
+  }
+  return { label: 'most recent' };
+}
+
+function scoreTextMatch(haystack: string, needle: string): number {
+  const h = normalizeHint(haystack);
+  const n = normalizeHint(needle);
+  if (!n || !h) return 0;
+  if (h === n) return 1;
+  if (h.includes(n) || n.includes(h)) return 0.85;
+  // token overlap (also keep CJK bigrams without spaces)
+  const ht = new Set(h.split(' ').filter((t) => t.length > 1));
+  const nt = n.split(' ').filter((t) => t.length > 1);
+  if (nt.length === 0) {
+    // e.g. needle "房租" with no spaces — substring already handled above
+    return 0;
+  }
+  let hit = 0;
+  for (const t of nt) if (ht.has(t) || h.includes(t)) hit += 1;
+  return hit / nt.length;
+}
+
+/** Topic synonyms so "房租" matches item "Rent" / "10月房租". */
+const TOPIC_SYNONYM_GROUPS: string[][] = [
+  ['房租', '租金', 'rent', 'rental', "first month's rent", 'housing'],
+  ['网费', '宽带', 'internet', 'wifi', 'broadband'],
+  ['水电', '水费', '电费', 'utilities', 'utility'],
+  ['物业', '管理费', 'condo fee', 'strata', 'hoa'],
+  ['保险', 'insurance'],
+  ['话费', '手机费', 'phone', 'mobile'],
+];
+
+function expandTopicHints(hint: string): string[] {
+  const base = normalizeHint(hint);
+  if (!base) return [];
+  const out = new Set<string>([base]);
+  for (const group of TOPIC_SYNONYM_GROUPS) {
+    const hit = group.some((g) => base.includes(normalizeHint(g)) || normalizeHint(g).includes(base));
+    if (hit) {
+      for (const g of group) out.add(normalizeHint(g));
+    }
+  }
+  return [...out].filter(Boolean);
+}
+
+function bestHintScore(haystack: string, hints: string[]): number {
+  let best = 0;
+  for (const h of hints) {
+    best = Math.max(best, scoreTextMatch(haystack, h));
+  }
+  return best;
+}
+
+type ReceiptItemLite = { name?: string | null; item_alias?: string | null };
+
+type ReceiptRowLite = {
+  id: string;
+  date: string;
+  total_amount: number;
+  currency: string | null;
+  account_id: string | null;
+  entity_id: string | null;
+  entities?: { id: string; name: string } | { id: string; name: string }[] | null;
+  accounts?: { id: string; name: string } | { id: string; name: string }[] | null;
+  receipt_items?: ReceiptItemLite[] | null;
+};
+
+function entityName(row: ReceiptRowLite): string {
+  const e = row.entities;
+  if (!e) return '';
+  return (Array.isArray(e) ? e[0]?.name : e.name) || '';
+}
+
+function accountName(row: ReceiptRowLite): string {
+  const a = row.accounts;
+  if (!a) return '';
+  return (Array.isArray(a) ? a[0]?.name : a.name) || '';
+}
+
+function itemNamesBlob(row: ReceiptRowLite): string {
+  const items = row.receipt_items;
+  if (!items?.length) return '';
+  return items
+    .map((it) => [it.name, it.item_alias].filter(Boolean).join(' '))
+    .filter(Boolean)
+    .join(' | ');
+}
+
+async function loadPatterns(spaceId: string, hint: string): Promise<PriorExpenseCandidate[]> {
+  try {
+    const hints = expandTopicHints(hint);
+    const { data, error } = await supabase
+      .from('expense_patterns')
+      .select(
+        'id, label, label_aliases, entity_id, account_id, typical_amount, currency, last_receipt_id, use_count'
+      )
+      .eq('space_id', spaceId)
+      .order('use_count', { ascending: false })
+      .limit(20);
+    if (error || !data?.length) return [];
+
+    const out: PriorExpenseCandidate[] = [];
+    for (const p of data) {
+      const aliases = Array.isArray(p.label_aliases) ? p.label_aliases : [];
+      const blob = [p.label, ...aliases].filter(Boolean).join(' ');
+      const score = Math.max(bestHintScore(blob, hints), bestHintScore(p.label || '', hints));
+      if (hint && score < 0.45) continue;
+      if (!p.last_receipt_id) continue;
+      out.push({
+        receiptId: p.last_receipt_id,
+        date: '',
+        supplierName: p.label || '',
+        totalAmount: Number(p.typical_amount) || 0,
+        currency: p.currency || undefined,
+        accountId: p.account_id || undefined,
+        score: score + Math.min(0.15, (Number(p.use_count) || 0) * 0.01),
+        matchReason: `Saved pattern “${p.label}”`,
+        patternLabel: p.label || undefined,
+      });
+    }
+    return out;
+  } catch {
+    // Table may not exist yet on older DBs — patterns are optional.
+    return [];
+  }
+}
+
+/**
+ * Find confirmed prior expenses for this space matching hint + time window.
+ */
+export async function findPriorExpenses(
+  intent: ReuseIntent,
+  options?: { limit?: number; spaceId?: string }
+): Promise<PriorExpenseCandidate[]> {
+  const user = await getCurrentUser(true);
+  const spaceId = options?.spaceId || user?.currentSpaceId || user?.spaceId || '';
+  if (!spaceId) return [];
+
+  const limit = options?.limit ?? 5;
+  const window = resolveTimeWindow(intent.timeRef);
+  const hint = intent.payeeHint || intent.raw;
+  const hints = expandTopicHints(hint);
+
+  const patternHits = hint ? await loadPatterns(spaceId, hint) : [];
+
+  let query = supabase
+    .from('receipts')
+    .select(
+      `
+      id, date, total_amount, currency, account_id, entity_id, status,
+      entities (id, name),
+      accounts (id, name),
+      receipt_items (name, item_alias)
+    `
+    )
+    .eq('space_id', spaceId)
+    .eq('status', 'confirmed')
+    .order('date', { ascending: false })
+    .limit(80);
+
+  if (window.start) query = query.gte('date', window.start);
+  if (window.end) query = query.lte('date', window.end);
+
+  const { data, error } = await query;
+  if (error) {
+    console.warn('[expense-history-reuse] findPriorExpenses query failed:', error.message);
+    return patternHits.slice(0, limit);
+  }
+
+  const rows = (data || []) as ReceiptRowLite[];
+  const scored: PriorExpenseCandidate[] = [];
+
+  for (const row of rows) {
+    const payee = entityName(row);
+    const itemsBlob = itemNamesBlob(row);
+    let score = 0;
+    let reason = `Confirmed expense on ${row.date}`;
+    if (hint) {
+      const payeeScore = bestHintScore(payee, hints);
+      const itemScore = bestHintScore(itemsBlob, hints);
+      score = Math.max(payeeScore, itemScore);
+      if (itemScore >= 0.45 && itemScore >= payeeScore) {
+        reason = `Matched line item “${itemsBlob.split(' | ')[0]}” (${window.label})`;
+      } else if (payeeScore >= 0.45) {
+        reason = `Matched payee “${payee}” (${window.label})`;
+      } else {
+        // No topic match — drop when user gave a hint (e.g. 房租 vs unrelated payee).
+        continue;
+      }
+    } else {
+      score = 0.35;
+      reason = `Most recent confirmed expense (${window.label})`;
+    }
+
+    // Prefer rows inside explicit month window (already filtered); bump amount presence
+    if (Number(row.total_amount) > 0) score += 0.05;
+
+    if (hint && score < 0.45) continue;
+
+    scored.push({
+      receiptId: row.id,
+      date: row.date,
+      supplierName: payee || itemsBlob.split(' | ')[0] || 'Unknown',
+      totalAmount: Number(row.total_amount) || 0,
+      currency: row.currency || undefined,
+      accountId: row.account_id || undefined,
+      accountName: accountName(row) || undefined,
+      score,
+      matchReason: reason,
+    });
+  }
+
+  // Merge pattern candidates (enrich date from receipt if needed)
+  const byId = new Map<string, PriorExpenseCandidate>();
+  for (const c of [...patternHits, ...scored]) {
+    const prev = byId.get(c.receiptId);
+    if (!prev || c.score > prev.score) byId.set(c.receiptId, c);
+  }
+
+  const merged = Array.from(byId.values()).sort((a, b) => b.score - a.score || b.date.localeCompare(a.date));
+
+  // Enrich pattern-only rows missing date/amount from receipt
+  for (const c of merged.slice(0, limit)) {
+    if (c.date && c.totalAmount) continue;
+    const full = await getReceiptById(c.receiptId);
+    if (!full) continue;
+    c.date = full.date;
+    c.totalAmount = full.totalAmount;
+    c.currency = full.currency;
+    c.accountId = full.accountId;
+    c.accountName = full.account?.name;
+    c.supplierName = full.supplierName || c.supplierName;
+  }
+
+  return merged.slice(0, limit);
+}
+
+function cloneItems(items: ReceiptItem[]): ReceiptItem[] {
+  return (items || []).map((it) => ({
+    name: it.name,
+    itemAlias: it.itemAlias,
+    categoryId: it.categoryId,
+    category: it.category,
+    attributionId: it.attributionId ?? null,
+    attribution: it.attribution,
+    price: it.price,
+    isAsset: !!it.isAsset,
+    confidence: it.confidence,
+  }));
+}
+
+function defaultReuseDate(): string {
+  return getLocalDateString();
+}
+
+function applyAmountAdjust(
+  base: number,
+  adj?: { op: 'add' | 'subtract' | 'set'; value: number } | null
+): number {
+  if (!adj || !Number.isFinite(Number(adj.value))) return base;
+  const v = Number(adj.value);
+  if (adj.op === 'add') return base + v;
+  if (adj.op === 'subtract') return Math.max(0, base - v);
+  if (adj.op === 'set') return v;
+  return base;
+}
+
+function rescaleItemsToTotal(items: ReceiptItem[], newTotal: number, tax: number): ReceiptItem[] {
+  const cloned = cloneItems(items);
+  if (cloned.length === 0) {
+    return [{ name: 'Expense', price: Math.max(0, newTotal - (tax || 0)), confidence: 0.9 }];
+  }
+  const target = Math.max(0, newTotal - (tax || 0));
+  if (cloned.length === 1) {
+    cloned[0] = { ...cloned[0], price: target };
+    return cloned;
+  }
+  const sum = cloned.reduce((s, it) => s + (Number(it.price) || 0), 0);
+  if (sum <= 0) {
+    cloned[0] = { ...cloned[0], price: target };
+    return cloned;
+  }
+  const scale = target / sum;
+  return cloned.map((it) => ({ ...it, price: Math.round((Number(it.price) || 0) * scale * 100) / 100 }));
+}
+
+/**
+ * Build a pending draft Receipt from a prior confirmed receipt (no insert yet).
+ */
+export function buildDraftFromPriorReceipt(
+  prior: Receipt,
+  opts?: { reuseFields?: ReuseField[]; date?: string; patch?: ExpenseGroundingPatch }
+): Omit<Receipt, 'id'> {
+  const fields = new Set(opts?.reuseFields?.length ? opts.reuseFields : DEFAULT_REUSE_FIELDS);
+  const patch = opts?.patch;
+  const date =
+    (patch?.set?.date && String(patch.set.date).trim()) ||
+    opts?.date ||
+    defaultReuseDate();
+  const currency =
+    (patch?.set?.currency && String(patch.set.currency).trim()) ||
+    (fields.has('currency') ? prior.currency : prior.currency);
+  const baseAmount = fields.has('totalAmount') ? Number(prior.totalAmount) || 0 : 0;
+  const totalAmount = applyAmountAdjust(baseAmount, patch?.adjust?.totalAmount);
+  const tax = fields.has('tax') ? prior.tax : 0;
+  let items =
+    fields.has('items') || fields.has('category') ? cloneItems(prior.items) : [];
+  if (fields.has('totalAmount') && totalAmount !== baseAmount) {
+    items = rescaleItemsToTotal(items, totalAmount, Number(tax) || 0);
+  }
+
+  return {
+    spaceId: prior.spaceId,
+    supplierName: fields.has('supplier') ? prior.supplierName : 'Unknown',
+    storeName: fields.has('supplier') ? prior.storeName : undefined,
+    entityId: fields.has('supplier') ? prior.entityId : undefined,
+    entity: fields.has('supplier') ? prior.entity : undefined,
+    totalAmount,
+    currency,
+    tax: fields.has('tax') ? prior.tax : 0,
+    taxBreakdown: fields.has('tax') ? prior.taxBreakdown : undefined,
+    date,
+    accountId: fields.has('accountId') ? prior.accountId : undefined,
+    account: fields.has('accountId') ? prior.account : undefined,
+    status: 'pending' as ReceiptStatus,
+    inputType: 'text',
+    items,
+    confidence: 0.92,
+    processedBy: 'history-reuse',
+    recognitionNotice: null,
+  };
+}
+
+/** Apply prior expense onto an existing processing receipt row. */
+export async function applyPriorExpenseToReceipt(
+  receiptId: string,
+  sourceReceiptId: string,
+  intent?: ReuseIntent
+): Promise<Receipt | null> {
+  const prior = await getReceiptById(sourceReceiptId);
+  if (!prior) return null;
+  const draft = buildDraftFromPriorReceipt(prior, {
+    reuseFields: intent?.reuseFields,
+  });
+  await updateReceipt(receiptId, { ...draft, status: 'pending' }, true);
+  return getReceiptById(receiptId);
+}
+
+/** Create a new pending receipt cloned from a prior one (optional set/adjust patch). */
+export async function createReceiptFromPrior(
+  sourceReceiptId: string,
+  intent?: ReuseIntent,
+  patch?: ExpenseGroundingPatch
+): Promise<Receipt | null> {
+  const prior = await getReceiptById(sourceReceiptId);
+  if (!prior) return null;
+  const draft = buildDraftFromPriorReceipt(prior, {
+    reuseFields: intent?.reuseFields,
+    patch,
+  });
+  const id = await saveReceipt(draft);
+  return getReceiptById(id);
+}
+
+/** Whether the utterance likely needs history grounding (reuse / relative change / recurring topic). */
+export function shouldTryHistoryGrounding(text: string): boolean {
+  const t = (text || '').trim();
+  if (!t) return false;
+  if (detectReuseIntent(t).isReuse) return true;
+  const topic =
+    /房租|租金|rent|网费|宽带|internet|水电|水费|电费|物业|保险|insurance|话费|手机费|condo|strata|hoa|utilities/i.test(
+      t
+    );
+  const relative =
+    /涨|降|少付|多付|增加|减少|上调|下调|increase|decrease|raise|lower|\+\s*\d|-\s*\d/i.test(t);
+  const timeAnchor = /上月|上个月|上次|last\s+month|last\s+time|本月|这个月|自动(支付|扣款|付款)|auto.?pay|\d{1,2}\s*月/i.test(
+    t
+  );
+  if (topic && (relative || timeAnchor)) return true;
+  if (relative && timeAnchor) return true;
+  // Topic alone without a clear absolute "pay X yuan" full ticket → try grounding first
+  if (topic && !/\b(买|coffee|starbucks|uber|午餐|晚饭|午饭)\b/i.test(t)) {
+    const absoluteOnly =
+      /^\s*.{0,12}\d+(\.\d+)?\s*(元|块|CAD|USD|AUD|EUR|\$|加元)/i.test(t) && !relative;
+    if (!absoluteOnly) return true;
+  }
+  return false;
+}
+
+async function loadGroundingCandidatePool(
+  spaceId: string,
+  opts?: { monthsBack?: number; limit?: number }
+): Promise<PriorExpenseCandidate[]> {
+  const monthsBack = opts?.monthsBack ?? 4;
+  const limit = opts?.limit ?? 30;
+  const start = new Date();
+  start.setMonth(start.getMonth() - monthsBack);
+  const startStr = getLocalDateString(start);
+
+  const { data, error } = await supabase
+    .from('receipts')
+    .select(
+      `
+      id, date, total_amount, currency, account_id, entity_id, status,
+      entities (id, name),
+      accounts (id, name),
+      receipt_items (name, item_alias)
+    `
+    )
+    .eq('space_id', spaceId)
+    .eq('status', 'confirmed')
+    .gte('date', startStr)
+    .order('date', { ascending: false })
+    .limit(limit);
+
+  if (error) {
+    console.warn('[expense-history-reuse] grounding pool query failed:', error.message);
+    return [];
+  }
+
+  return ((data || []) as ReceiptRowLite[]).map((row) => {
+    const payee = entityName(row);
+    const itemsBlob = itemNamesBlob(row);
+    return {
+      receiptId: row.id,
+      date: row.date,
+      supplierName: payee || itemsBlob.split(' | ')[0] || 'Unknown',
+      totalAmount: Number(row.total_amount) || 0,
+      currency: row.currency || undefined,
+      accountId: row.account_id || undefined,
+      accountName: accountName(row) || undefined,
+      score: 0.5,
+      matchReason: itemsBlob ? `items: ${itemsBlob}` : `payee: ${payee || '?'}`,
+    };
+  });
+}
+
+function patchFromModel(decision: {
+  set?: ExpenseGroundingPatch['set'];
+  adjust?: ExpenseGroundingPatch['adjust'];
+  topicLabel?: string | null;
+}): ExpenseGroundingPatch {
+  return {
+    set: decision.set,
+    adjust: decision.adjust,
+    topicLabel: decision.topicLabel,
+  };
+}
+
+function explainGroundedApply(
+  c: PriorExpenseCandidate,
+  patch: ExpenseGroundingPatch,
+  finalAmount: number
+): string {
+  const adj = patch.adjust?.totalAmount;
+  let amountNote = formatMoney(finalAmount, c.currency);
+  if (adj?.op === 'add') {
+    amountNote = `${formatMoney(c.totalAmount, c.currency)} + ${adj.value} → ${amountNote}`;
+  } else if (adj?.op === 'subtract') {
+    amountNote = `${formatMoney(c.totalAmount, c.currency)} - ${adj.value} → ${amountNote}`;
+  }
+  const dateNote = patch.set?.date ? ` · date ${patch.set.date}` : '';
+  return `Based on ${c.supplierName} (${c.date}): ${amountNote}${dateNote}${c.accountName ? ` · ${c.accountName}` : ''}`;
+}
+
+function formatMoney(amount: number, currency?: string): string {
+  const cur = currency || '';
+  const n = Number.isFinite(amount) ? amount.toFixed(2) : '0.00';
+  return cur ? `${cur} ${n}` : n;
+}
+
+export function explainCandidate(c: PriorExpenseCandidate): string {
+  const pay = c.accountName ? ` · ${c.accountName}` : '';
+  return `${c.supplierName} · ${formatMoney(c.totalAmount, c.currency)} · ${c.date}${pay}`;
+}
+
+/**
+ * End-to-end: grounded selection + optional amount/date patches.
+ * - none → caller may use normal Gemini (brand-new expense)
+ * - applied → draft cloned from DB id (+ patches)
+ * - candidates → UI picker (patches preserved)
+ * - unresolved → show message; do NOT invent $0
+ */
+export async function tryReuseExpenseFromText(
+  text: string,
+  options?: { spaceId?: string; autoApplyMinScore?: number }
+): Promise<ReuseAttemptResult> {
+  const raw = (text || '').trim();
+  if (!raw) return { kind: 'none' };
+  if (!shouldTryHistoryGrounding(raw)) return { kind: 'none' };
+
+  const user = await getCurrentUser(true);
+  const spaceId = options?.spaceId || user?.currentSpaceId || user?.spaceId || '';
+  if (!spaceId) return { kind: 'none' };
+
+  const intent = detectReuseIntent(raw);
+  const pool = await loadGroundingCandidatePool(spaceId, { monthsBack: 4, limit: 30 });
+
+  // Also merge pattern-linked receipts into the pool for alias learning
+  const patternHits = intent.payeeHint
+    ? await loadPatterns(spaceId, intent.payeeHint)
+    : await loadPatterns(spaceId, raw.slice(0, 32));
+  const byId = new Map<string, PriorExpenseCandidate>();
+  for (const c of [...pool, ...patternHits]) {
+    if (!byId.has(c.receiptId)) byId.set(c.receiptId, c);
+  }
+  const candidates = Array.from(byId.values());
+
+  if (candidates.length === 0) {
+    if (intent.isReuse || /涨|降|increase|decrease/i.test(raw)) {
+      return {
+        kind: 'unresolved',
+        explanation:
+          'Could not find a prior expense to base this on. Log the full amount once, then reuse next time.',
+      };
+    }
+    return { kind: 'none' };
+  }
+
+  // Ensure rows have date/amount/items for the model catalog
+  for (const c of candidates) {
+    if (c.date && c.totalAmount && c.matchReason?.startsWith('items:')) continue;
+    const full = await getReceiptById(c.receiptId);
+    if (!full) continue;
+    c.date = c.date || full.date;
+    c.totalAmount = c.totalAmount || full.totalAmount;
+    c.currency = c.currency || full.currency;
+    c.accountId = c.accountId || full.accountId;
+    c.accountName = c.accountName || full.account?.name;
+    c.supplierName = full.supplierName || c.supplierName;
+    if (!c.matchReason?.startsWith('items:') && full.items?.length) {
+      c.matchReason = `items: ${full.items
+        .map((it) => [it.name, it.itemAlias].filter(Boolean).join(' '))
+        .join(' | ')}`;
+    }
+  }
+
+  const { selectGroundedExpenseDecision } = await import('./gemini');
+  const modelDecision = await selectGroundedExpenseDecision(
+    raw,
+    candidates.map((c) => ({
+      id: c.receiptId,
+      date: c.date,
+      payee: c.supplierName,
+      items: c.matchReason?.startsWith('items:')
+        ? c.matchReason.replace(/^items:\s*/, '')
+        : c.matchReason || '',
+      amount: c.totalAmount,
+      currency: c.currency || '',
+      account: c.accountName || '',
+    }))
+  );
+
+  const patch = patchFromModel(modelDecision);
+  const allowedIds = new Set(candidates.map((c) => c.receiptId));
+
+  if (modelDecision.decision === 'new') {
+    // Relative change without admitting a base → do not invent
+    if (patch.adjust?.totalAmount?.op === 'add' || patch.adjust?.totalAmount?.op === 'subtract') {
+      return {
+        kind: 'unresolved',
+        explanation:
+          modelDecision.reason ||
+          'Need a prior expense to apply that amount change. Pick from history or enter the full total.',
+      };
+    }
+    return { kind: 'none' };
+  }
+
+  if (modelDecision.decision === 'ambiguous') {
+    const ids = (modelDecision.candidateReceiptIds || []).filter((id) => allowedIds.has(id));
+    const picked = (ids.length ? ids : candidates.slice(0, 5).map((c) => c.receiptId))
+      .map((id) => candidates.find((c) => c.receiptId === id))
+      .filter(Boolean) as PriorExpenseCandidate[];
+    if (picked.length === 0) {
+      return {
+        kind: 'unresolved',
+        explanation: 'Several past expenses might match, but none could be loaded.',
+      };
+    }
+    if (picked.length === 1) {
+      const receipt = await createReceiptFromPrior(picked[0].receiptId, intent, patch);
+      if (!receipt) {
+        return { kind: 'unresolved', explanation: 'Failed to build draft from the matched expense.' };
+      }
+      return {
+        kind: 'applied',
+        receipt,
+        sourceReceiptId: picked[0].receiptId,
+        explanation: explainGroundedApply(picked[0], patch, receipt.totalAmount),
+        patch,
+      };
+    }
+    return {
+      kind: 'candidates',
+      intent: intent.isReuse
+        ? intent
+        : {
+            isReuse: true,
+            payeeHint: modelDecision.topicLabel || intent.payeeHint || '',
+            timeRef: intent.timeRef,
+            reuseFields: intent.reuseFields,
+            raw,
+          },
+      candidates: picked,
+      explanation:
+        modelDecision.reason ||
+        'Several past expenses match. Pick one to use as the base.',
+      patch,
+    };
+  }
+
+  // decision === 'reuse'
+  const baseId = modelDecision.baseReceiptId || '';
+  if (!baseId || !allowedIds.has(baseId)) {
+    // Model hallucinated id — fall back to heuristic top match if confident, else unresolved
+    const heuristic = await findPriorExpenses(
+      intent.isReuse
+        ? intent
+        : {
+            isReuse: true,
+            payeeHint: modelDecision.topicLabel || stripReusePhrases(raw) || raw,
+            timeRef: { type: 'previous_month' },
+            reuseFields: [...DEFAULT_REUSE_FIELDS],
+            raw,
+          },
+      { spaceId, limit: 5 }
+    );
+    if (heuristic.length === 1 || (heuristic[0] && heuristic[0].score >= 0.85)) {
+      const top = heuristic[0];
+      const receipt = await createReceiptFromPrior(top.receiptId, intent, patch);
+      if (receipt) {
+        return {
+          kind: 'applied',
+          receipt,
+          sourceReceiptId: top.receiptId,
+          explanation: explainGroundedApply(top, patch, receipt.totalAmount),
+          patch,
+        };
+      }
+    }
+    if (heuristic.length > 1) {
+      return {
+        kind: 'candidates',
+        intent,
+        candidates: heuristic,
+        explanation: 'Pick which past expense this refers to.',
+        patch,
+      };
+    }
+    return {
+      kind: 'unresolved',
+      explanation:
+        modelDecision.reason ||
+        'Could not safely match this to a prior expense. Please pick from history or enter the full total.',
+    };
+  }
+
+  const base = candidates.find((c) => c.receiptId === baseId)!;
+  const receipt = await createReceiptFromPrior(baseId, intent, patch);
+  if (!receipt) {
+    return { kind: 'unresolved', explanation: 'Failed to build draft from the matched expense.' };
+  }
+  return {
+    kind: 'applied',
+    receipt,
+    sourceReceiptId: baseId,
+    explanation: explainGroundedApply(base, patch, receipt.totalAmount),
+    patch,
+  };
+}
+
+/**
+ * Upsert a weak-learning pattern after the user confirms a receipt.
+ * No-op if expense_patterns table is missing.
+ */
+export async function learnExpensePatternFromReceipt(
+  receipt: Receipt,
+  opts?: { labelHint?: string; aliases?: string[] }
+): Promise<void> {
+  try {
+    const spaceId = receipt.spaceId;
+    if (!spaceId || !receipt.id) return;
+    if (receipt.status !== 'confirmed') return;
+
+    const label =
+      (opts?.labelHint || '').trim() ||
+      receipt.supplierName?.trim() ||
+      receipt.items?.[0]?.name?.trim() ||
+      '';
+    if (!label || label === 'Unknown' || label === 'Processing...') return;
+
+    const extraAliases = (opts?.aliases || [])
+      .map((a) => String(a || '').trim())
+      .filter((a) => a && a.toLowerCase() !== label.toLowerCase());
+
+    const { data: existing } = await supabase
+      .from('expense_patterns')
+      .select('id, use_count, label_aliases')
+      .eq('space_id', spaceId)
+      .ilike('label', label)
+      .maybeSingle();
+
+    const mergedAliases = [
+      ...new Set([
+        ...(Array.isArray(existing?.label_aliases) ? existing.label_aliases : []),
+        ...extraAliases,
+      ]),
+    ].slice(0, 20);
+
+    const payload = {
+      space_id: spaceId,
+      label,
+      entity_id: receipt.entityId || null,
+      account_id: receipt.accountId || null,
+      typical_amount: receipt.totalAmount,
+      currency: receipt.currency || null,
+      category_id: receipt.items?.[0]?.categoryId || null,
+      last_receipt_id: receipt.id,
+      last_used_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      label_aliases: mergedAliases,
+    };
+
+    if (existing?.id) {
+      await supabase
+        .from('expense_patterns')
+        .update({
+          ...payload,
+          use_count: (Number(existing.use_count) || 0) + 1,
+        })
+        .eq('id', existing.id);
+    } else {
+      await supabase.from('expense_patterns').insert({
+        ...payload,
+        use_count: 1,
+      });
+    }
+
+    // Second row keyed by how the user said it (e.g. 房租 → same receipt as Thorwin)
+    for (const alias of extraAliases) {
+      if (!alias) continue;
+      const { data: byAlias } = await supabase
+        .from('expense_patterns')
+        .select('id')
+        .eq('space_id', spaceId)
+        .ilike('label', alias)
+        .maybeSingle();
+      if (byAlias?.id) continue;
+      await supabase.from('expense_patterns').insert({
+        space_id: spaceId,
+        label: alias,
+        label_aliases: [label],
+        entity_id: receipt.entityId || null,
+        account_id: receipt.accountId || null,
+        typical_amount: receipt.totalAmount,
+        currency: receipt.currency || null,
+        category_id: receipt.items?.[0]?.categoryId || null,
+        last_receipt_id: receipt.id,
+        use_count: 1,
+        last_used_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+    }
+  } catch (e) {
+    console.warn('[expense-history-reuse] learn pattern skipped:', e);
+  }
+}
+
+/** Optional: enrich Gemini text prompt with short history snippets (fallback path). */
+export async function buildHistoryContextSnippetForPrompt(spaceId: string, limit = 5): Promise<string> {
+  try {
+    const { data } = await supabase
+      .from('receipts')
+      .select(
+        `
+        date, total_amount, currency, status,
+        entities (name),
+        accounts (name),
+        receipt_items (name, item_alias)
+      `
+      )
+      .eq('space_id', spaceId)
+      .eq('status', 'confirmed')
+      .order('date', { ascending: false })
+      .limit(limit);
+    if (!data?.length) return '';
+    const lines = data.map((r: any) => {
+      const payee = Array.isArray(r.entities) ? r.entities[0]?.name : r.entities?.name;
+      const acct = Array.isArray(r.accounts) ? r.accounts[0]?.name : r.accounts?.name;
+      const items = Array.isArray(r.receipt_items)
+        ? r.receipt_items
+            .map((it: any) => it?.name || it?.item_alias)
+            .filter(Boolean)
+            .slice(0, 3)
+            .join(', ')
+        : '';
+      return `- ${r.date}: ${payee || '?'} [${items || 'no items'}] ${r.currency || ''} ${Number(r.total_amount).toFixed(2)}${acct ? ` via ${acct}` : ''}`;
+    });
+    return `Recent confirmed expenses (for “same as last month / last time” reuse only; copy numbers exactly, do not invent):\n${lines.join('\n')}`;
+  } catch {
+    return '';
+  }
+}
+
+/** Lightweight audio → transcript for reuse intent (P1). */
+export async function transcribeAudioForReuseIntent(audioUri: string): Promise<string> {
+  try {
+    const { transcribeAudioUtterance } = await import('./gemini');
+    return await transcribeAudioUtterance(audioUri);
+  } catch {
+    return '';
+  }
+}

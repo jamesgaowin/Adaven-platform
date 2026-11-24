@@ -33,6 +33,17 @@ import {
   processReceiptFromAudioInBackground,
 } from '@/lib/receipt-processor';
 import {
+  tryReuseExpenseFromText,
+  createReceiptFromPrior,
+  explainCandidate,
+  learnExpensePatternFromReceipt,
+  shouldTryHistoryGrounding,
+  transcribeAudioForReuseIntent,
+  type PriorExpenseCandidate,
+  type ReuseIntent,
+  type ExpenseGroundingPatch,
+} from '@/lib/expense-history-reuse';
+import {
   createProcessingInvoice,
   processInvoiceInBackground,
   processInvoiceFromDocumentInBackground,
@@ -436,6 +447,17 @@ interface Message {
     confirmed?: boolean;
     canceled?: boolean;
   };
+  /** Grounded history match: user picks which prior expense is the base */
+  reuseCandidates?: {
+    intent: ReuseIntent;
+    candidates: PriorExpenseCandidate[];
+    explanation: string;
+    sourceText: string;
+    patch?: ExpenseGroundingPatch;
+    resolved?: boolean;
+  };
+  /** How the user referred to a reused expense (e.g. 房租) — for pattern learning */
+  expenseTopicLabel?: string;
   receiptDeleted?: boolean;
   invoiceDeleted?: boolean;
   inboundDeleted?: boolean;
@@ -1555,6 +1577,53 @@ function ChatToLogScreen(props: { voucherType?: VoucherLogType }) {
     input.click();
   }, [effectiveProjectId, isProcessing, voucherType, isDesktopWeb]);
 
+  const handleApplyReuseCandidate = async (
+    messageId: string,
+    candidate: PriorExpenseCandidate,
+    intent: ReuseIntent,
+    sourceText: string,
+    patch?: ExpenseGroundingPatch
+  ) => {
+    try {
+      const receipt = await createReceiptFromPrior(candidate.receiptId, intent, patch);
+      if (!receipt?.id) {
+        showToast('Failed to reuse that expense.', 'error');
+        return;
+      }
+      await saveChatLog({
+        receiptId: receipt.id,
+        voucherType: 'receipt',
+        type: 'text',
+        modelName: 'history-reuse',
+        prompt: sourceText,
+        response: explainCandidate(candidate),
+        requestData: { rawText: sourceText, reusedFrom: candidate.receiptId, patch },
+        responseData: { receiptPreview: receipt },
+        success: true,
+      });
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === messageId
+            ? {
+                id: `reuse-preview-${receipt.id}`,
+                text: `Based on: ${explainCandidate(candidate)}`,
+                isUser: false,
+                timestamp: new Date(),
+                receiptPreview: receipt,
+                expenseTopicLabel: patch?.topicLabel || undefined,
+                reuseCandidates: m.reuseCandidates
+                  ? { ...m.reuseCandidates, resolved: true }
+                  : undefined,
+              }
+            : m
+        )
+      );
+    } catch (e) {
+      console.error('apply reuse candidate failed:', e);
+      showToast(e instanceof Error ? e.message : 'Failed to reuse expense.', 'error');
+    }
+  };
+
   const handleSend = async () => {
     const text = inputText.trim();
     const hasStaged = stagedAttachmentFiles.length > 0;
@@ -2156,6 +2225,90 @@ function ChatToLogScreen(props: { voucherType?: VoucherLogType }) {
         ...prev,
       ]);
       try {
+        // Grounded history: select prior receipt id + optional amount/date patches
+        if (voucherType === 'receipt' && shouldTryHistoryGrounding(text)) {
+          const reuse = await tryReuseExpenseFromText(text);
+          if (reuse.kind === 'applied') {
+            await saveChatLog({
+              receiptId: reuse.receipt.id,
+              voucherType: 'receipt',
+              type: 'text',
+              modelName: 'history-reuse',
+              prompt: text,
+              response: reuse.explanation,
+              requestData: {
+                rawText: text,
+                reusedFrom: reuse.sourceReceiptId,
+                patch: reuse.patch,
+              },
+              responseData: { receiptPreview: reuse.receipt },
+              success: true,
+            });
+            setIsProcessing(false);
+            if (mountedRef.current) {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === loadingCardId
+                    ? {
+                        id: `reuse-preview-${reuse.receipt.id}`,
+                        text: reuse.explanation,
+                        isUser: false,
+                        timestamp: new Date(),
+                        receiptPreview: reuse.receipt,
+                        expenseTopicLabel: reuse.patch?.topicLabel || undefined,
+                      }
+                    : m
+                )
+              );
+            }
+            return;
+          }
+          if (reuse.kind === 'candidates' && reuse.candidates.length > 0) {
+            setIsProcessing(false);
+            if (mountedRef.current) {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === loadingCardId
+                    ? {
+                        id: `reuse-candidates-${Date.now()}`,
+                        text: reuse.explanation,
+                        isUser: false,
+                        timestamp: new Date(),
+                        reuseCandidates: {
+                          intent: reuse.intent,
+                          candidates: reuse.candidates,
+                          explanation: reuse.explanation,
+                          sourceText: text,
+                          patch: reuse.patch,
+                        },
+                      }
+                    : m
+                )
+              );
+            }
+            return;
+          }
+          if (reuse.kind === 'unresolved') {
+            setIsProcessing(false);
+            if (mountedRef.current) {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === loadingCardId
+                    ? {
+                        id: `reuse-unresolved-${Date.now()}`,
+                        text: `❌ ${reuse.explanation}`,
+                        isUser: false,
+                        timestamp: new Date(),
+                      }
+                    : m
+                )
+              );
+            }
+            return;
+          }
+          // kind === 'none' → brand-new expense → Gemini
+        }
+
         if (voucherType === 'invoice') {
           const invoiceId = await createProcessingInvoice({ inputType: 'text' });
           await saveChatLog({
@@ -2521,6 +2674,104 @@ function ChatToLogScreen(props: { voucherType?: VoucherLogType }) {
           { id: loadingCardId, text: '', isUser: false, timestamp: new Date(), previewCardLoading: true },
           ...prev,
         ]);
+
+        // Voice → transcript → same grounded history path as text (expenses only)
+        if (voucherType === 'receipt') {
+          try {
+            const transcript = await transcribeAudioForReuseIntent(localUri);
+            if (transcript && shouldTryHistoryGrounding(transcript)) {
+              const reuse = await tryReuseExpenseFromText(transcript);
+              if (reuse.kind === 'applied') {
+                await saveChatLog({
+                  receiptId: reuse.receipt.id,
+                  voucherType: 'receipt',
+                  type: 'audio',
+                  modelName: 'history-reuse',
+                  prompt: transcript,
+                  response: reuse.explanation,
+                  requestData: {
+                    audioDurationSeconds: duration,
+                    transcript,
+                    reusedFrom: reuse.sourceReceiptId,
+                    patch: reuse.patch,
+                  },
+                  responseData: { receiptPreview: reuse.receipt },
+                  success: true,
+                  attachmentUrl: audioUrl,
+                });
+                setIsProcessing(false);
+                setRecordingDuration(0);
+                recordingDurationRef.current = 0;
+                if (mountedRef.current) {
+                  setMessages((prev) =>
+                    prev.map((m) =>
+                      m.id === loadingCardId
+                        ? {
+                            id: `reuse-voice-${reuse.receipt.id}`,
+                            text: reuse.explanation,
+                            isUser: false,
+                            timestamp: new Date(),
+                            receiptPreview: reuse.receipt,
+                            expenseTopicLabel: reuse.patch?.topicLabel || undefined,
+                          }
+                        : m
+                    )
+                  );
+                }
+                return;
+              }
+              if (reuse.kind === 'candidates' && reuse.candidates.length > 0) {
+                setIsProcessing(false);
+                setRecordingDuration(0);
+                recordingDurationRef.current = 0;
+                if (mountedRef.current) {
+                  setMessages((prev) =>
+                    prev.map((m) =>
+                      m.id === loadingCardId
+                        ? {
+                            id: `reuse-voice-candidates-${Date.now()}`,
+                            text: reuse.explanation,
+                            isUser: false,
+                            timestamp: new Date(),
+                            reuseCandidates: {
+                              intent: reuse.intent,
+                              candidates: reuse.candidates,
+                              explanation: reuse.explanation,
+                              sourceText: transcript,
+                              patch: reuse.patch,
+                            },
+                          }
+                        : m
+                    )
+                  );
+                }
+                return;
+              }
+              if (reuse.kind === 'unresolved') {
+                setIsProcessing(false);
+                setRecordingDuration(0);
+                recordingDurationRef.current = 0;
+                if (mountedRef.current) {
+                  setMessages((prev) =>
+                    prev.map((m) =>
+                      m.id === loadingCardId
+                        ? {
+                            id: `reuse-voice-unresolved-${Date.now()}`,
+                            text: `❌ ${reuse.explanation}`,
+                            isUser: false,
+                            timestamp: new Date(),
+                          }
+                        : m
+                    )
+                  );
+                }
+                return;
+              }
+            }
+          } catch (reuseErr) {
+            console.warn('Voice history-reuse preflight failed, falling back to Gemini:', reuseErr);
+          }
+        }
         if (voucherType === 'invoice') {
           const invoiceId = await createProcessingInvoice({ inputType: 'audio' });
           await saveChatLog({
@@ -2940,6 +3191,44 @@ function ChatToLogScreen(props: { voucherType?: VoucherLogType }) {
                 <ActivityIndicator size="small" color="#6C5CE7" />
               </View>
             )}
+            {message.reuseCandidates && !message.reuseCandidates.resolved && (
+              <View style={styles.receiptPreviewCard}>
+                <View style={styles.receiptPreviewHeader}>
+                  <Ionicons name="repeat-outline" size={20} color="#6C5CE7" />
+                  <Text style={styles.receiptPreviewTitle}>Reuse past expense</Text>
+                </View>
+                <Text style={[styles.receiptPreviewLabel, { marginBottom: 10 }]}>
+                  {message.reuseCandidates.explanation}
+                </Text>
+                {message.reuseCandidates.candidates.map((c) => (
+                  <TouchableOpacity
+                    key={c.receiptId}
+                    style={styles.reuseCandidateRow}
+                    activeOpacity={0.75}
+                    onPress={() =>
+                      void handleApplyReuseCandidate(
+                        message.id,
+                        c,
+                        message.reuseCandidates!.intent,
+                        message.reuseCandidates!.sourceText,
+                        message.reuseCandidates!.patch
+                      )
+                    }
+                  >
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={styles.receiptPreviewValue} numberOfLines={1}>
+                        {c.supplierName}
+                      </Text>
+                      <Text style={styles.receiptPreviewLabel} numberOfLines={2}>
+                        {explainCandidate(c)}
+                        {c.matchReason ? ` · ${c.matchReason}` : ''}
+                      </Text>
+                    </View>
+                    <Text style={styles.reuseCandidateUse}>Use</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            )}
             {/* 识别结果预览卡片：仅当前助理类型匹配时展示，避免切换后串数据 */}
             {message.receiptPreview && (voucherType === 'receipt' || message.voucherType === 'receipt') && (
               isProcessingOrIncompletePreview(message.receiptPreview) ? (
@@ -3100,6 +3389,15 @@ function ChatToLogScreen(props: { voucherType?: VoucherLogType }) {
 
                         // 更新小票状态为已确认（传完整 receipt 与 invoice/inbound/outbound 确认逻辑一致）
                         await updateReceipt(message.receiptPreview.id, { ...receipt, status: 'confirmed' });
+                        void learnExpensePatternFromReceipt(
+                          { ...receipt, status: 'confirmed' },
+                          {
+                            labelHint: message.expenseTopicLabel || undefined,
+                            aliases: message.expenseTopicLabel
+                              ? [message.expenseTopicLabel]
+                              : undefined,
+                          }
+                        );
 
                         // 更新本地状态
                         setConfirmedReceipts((prev) => new Set(prev).add(message.receiptPreview!.id!));
@@ -4399,6 +4697,20 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.1,
     shadowRadius: 4,
     elevation: 2,
+  },
+  reuseCandidateRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: '#E9ECEF',
+  },
+  reuseCandidateUse: {
+    color: '#6C5CE7',
+    fontWeight: '700',
+    fontSize: 14,
+    paddingHorizontal: 4,
   },
   receiptPreviewHeader: {
     flexDirection: 'row',
