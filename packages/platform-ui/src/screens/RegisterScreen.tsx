@@ -23,8 +23,10 @@ import {
   verifyEmailOtp,
   resendEmailOtp,
   registerWithInvitation,
+  getPlatformClient,
+  savePendingInviteContext,
+  readPendingInviteContext,
 } from '@adaven/platform-core';
-import { getPlatformClient } from '@adaven/platform-core';
 import { showToast } from '../lib/toast';
 import { getProductUi } from '../product';
 import { ThirdPartyAuthButtons } from '../ThirdPartyAuthButtons';
@@ -44,7 +46,8 @@ export default function RegisterScreen() {
     firmClientId?: string;
     fromInvite?: string;
   }>();
-  const inviteId = (params.inviteId ?? '').trim();
+  const storedInvite = readPendingInviteContext();
+  const inviteId = (params.inviteId ?? '').trim() || storedInvite?.inviteId || '';
   const isFromInvite = params.fromInvite === '1' || params.fromInvite === 'true';
   /** Invite deep link or post-confirm complete-profile — lock email and never ask for OTP again. */
   const isInviteRegistration = isFromInvite || Boolean(inviteId);
@@ -65,13 +68,21 @@ export default function RegisterScreen() {
   useEffect(() => {
     if (params.email) {
       setEmail(params.email);
+    } else if (storedInvite?.email) {
+      setEmail(storedInvite.email);
+    }
+    if (inviteId) {
+      savePendingInviteContext({
+        inviteId,
+        email: params.email || storedInvite?.email || undefined,
+      });
     }
   }, [params]);
 
   // 邀请深链：邮箱锁定即可提交（无需 session）
   useEffect(() => {
     if (!inviteId || isFromInvite) return;
-    setInviteReady(Boolean((params.email || email || '').trim()));
+    setInviteReady(Boolean((params.email || email || storedInvite?.email || '').trim()));
   }, [inviteId, isFromInvite, params.email, email]);
 
   // 邀请补全：已通过邮件验证，从 session 取邮箱并锁定
@@ -213,9 +224,27 @@ export default function RegisterScreen() {
         let userMessage = errorMessage;
         
         if (errorMessage.includes('confirmation email') || errorMessage.includes('sending email')) {
-          userMessage = 'Failed to send confirmation email. Please check:\n\n1. SMTP configuration in Supabase Dashboard\n2. Email server settings\n3. Check Supabase Auth Logs for details\n\nSee EMAIL_SMTP_TROUBLESHOOTING.md for help.';
-        } else if (errorMessage.includes('already registered') || errorMessage.includes('email already')) {
-          userMessage = 'This email is already registered. Please sign in instead.';
+          userMessage =
+            'Failed to send confirmation email. If you were invited to a team, open the invitation link from your inbox instead — invited accounts do not use a separate signup code.';
+        } else if (
+          errorMessage.includes('already registered') ||
+          errorMessage.includes('email already') ||
+          errorMessage.toLowerCase().includes('user already')
+        ) {
+          const ctx = readPendingInviteContext();
+          const id = inviteId || ctx?.inviteId || '';
+          userMessage = id
+            ? 'This email was already invited. Sign in with that address (Google must match the invite email), then accept the invitation. No new verification code is sent for invited accounts.'
+            : 'This email is already registered. Please sign in instead.';
+          showToast(userMessage, 'error', 5500);
+          router.replace({
+            pathname: '/login',
+            params: {
+              email: email.trim(),
+              ...(id ? { inviteId: id } : {}),
+            },
+          } as never);
+          return;
         }
         
         showToast(userMessage, 'error');

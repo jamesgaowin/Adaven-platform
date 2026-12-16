@@ -15,6 +15,8 @@ import {
   getEnabledAuthProviders,
   getPlatformClient,
   signInWithOAuth,
+  resolveRouteAfterAuth,
+  readPendingInviteContext,
   type AuthProviderId,
 } from '@adaven/platform-core';
 import { AUTH_FORM } from './styles/auth-form';
@@ -166,7 +168,13 @@ export function ThirdPartyAuthButtons({
             data: { session },
           } = await getPlatformClient().auth.getSession();
           if (session?.user) {
-            router.replace('/');
+            const ctx = readPendingInviteContext();
+            if (ctx?.email && session.user.email?.toLowerCase() !== ctx.email) {
+              onError?.(
+                `This invitation is for ${ctx.email}. You signed in as ${session.user.email}. Use the invited Google account.`
+              );
+            }
+            router.replace((await resolveRouteAfterAuth()) as never);
             return;
           }
         } catch {
@@ -175,7 +183,7 @@ export function ThirdPartyAuthButtons({
         onError?.(failure);
         return;
       }
-      router.replace('/');
+      router.replace((await resolveRouteAfterAuth()) as never);
     } catch (err) {
       onError?.(err instanceof Error ? err.message : `${LABELS[provider]} failed.`);
     } finally {

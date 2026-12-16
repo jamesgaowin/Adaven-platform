@@ -2,8 +2,11 @@ import { useEffect, useState } from 'react';
 import { View, Text, StyleSheet, ActivityIndicator, TouchableOpacity } from 'react-native';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
-import { getPlatformClient } from '@adaven/platform-core';
-import { getInvitationById } from '@adaven/platform-core';
+import {
+  getPlatformClient,
+  getInvitationById,
+  savePendingInviteContext,
+} from '@adaven/platform-core';
 
 type NextAction = { pathname: string; params?: Record<string, string> };
 
@@ -48,6 +51,11 @@ export default function InviteScreen() {
         return;
       }
 
+      savePendingInviteContext({
+        inviteId: String(invitationId),
+        email: invitation.inviteeEmail,
+      });
+
       const { data: { user: authUser } } = await getPlatformClient().auth.getUser();
 
       if (authUser) {
@@ -57,7 +65,12 @@ export default function InviteScreen() {
           .eq('id', authUser.id)
           .single();
 
-        if (userData && userData.email.toLowerCase() === invitation.inviteeEmail.toLowerCase()) {
+        const sessionEmail = (
+          userData?.email ||
+          authUser.email ||
+          ''
+        ).toLowerCase();
+        if (sessionEmail && sessionEmail === invitation.inviteeEmail.toLowerCase()) {
           setStatus('ready');
           setMessage('This invitation is for you. Continue to accept it.');
           setNextAction({ pathname: '/handle-invitations' });
@@ -66,8 +79,13 @@ export default function InviteScreen() {
         }
 
         setStatus('error');
-        setMessage('This invitation is for a different email address. Please log out and sign in with the correct account.');
-        setNextAction({ pathname: '/login', params: { email: invitation.inviteeEmail } });
+        setMessage(
+          `This invitation is for ${invitation.inviteeEmail}. You are signed in as ${sessionEmail || 'another account'}. Sign out, then continue with the invited email (Google must use that same address).`
+        );
+        setNextAction({
+          pathname: '/login',
+          params: { inviteId: String(invitationId), email: invitation.inviteeEmail },
+        });
         setButtonLabel('Go to Login');
         return;
       }

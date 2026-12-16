@@ -12,7 +12,12 @@ import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
 import { getCurrentUser, getCurrentSpace, setCurrentSpace, getUserSpaces, isAuthenticated } from '@adaven/platform-core';
 import { initializeAuthCache } from '@adaven/platform-core';
-import { getPendingInvitationsForUser, acceptInvitation, declineInvitation } from '@adaven/platform-core';
+import {
+  getPendingInvitationsForUser,
+  acceptInvitation,
+  declineInvitation,
+  clearPendingInviteContext,
+} from '@adaven/platform-core';
 import { showToast } from '../lib/toast';
 import { confirmDestructive } from '../lib/alertWeb';
 import { filterToAllowedSpaces } from '../product';
@@ -214,6 +219,8 @@ export default function HandleInvitationsScreen() {
         setAcceptingInvite(false);
         return;
       }
+
+      clearPendingInviteContext();
 
       // 接受邀请后，自动切换到新加入的空间
       const { error: switchError } = await setCurrentSpace(inviteSpaceId);

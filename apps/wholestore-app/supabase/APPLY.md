@@ -46,6 +46,7 @@ CLI on this machine can stay **Developer** for later SQL (`db query`). Keep **Ow
 15. `packages/db-platform/sql/039_wholestore_erp_pricing.sql` / `20261116010000_wholestore_erp_pricing.sql` — applied 2026-11-15 via `supabase db query --linked` (Wholestore only). ERP connection, SKU sync fields, price lists + MOQ, dealer shop RPC, order ERP push columns. Deploy Edge Function `erp-proxy` separately.
 16. `packages/db-platform/sql/040_wholestore_showcase_bands.sql` / `20261116020000_wholestore_showcase_bands.sql` — applied 2026-11-16 via `supabase db query --remote` (Wholestore only). Simplified showcase bands + dealer storefront RPC.
 17. `packages/db-platform/sql/041_space_invitations_realtime.sql` / `20261116030000_space_invitations_realtime.sql` — applied 2026-11-16 via `supabase db query --remote` (Wholestore only). Invitee sidebar badge realtime.
+18. `20261104020000_reassert_crm_postgrest_schemas.sql` — re-applied 2026-12-13 via Management API `database/query` (same wipe: REST hint was `public, graphql_public, provider, consumer`, no `crm`). Role config is `public, graphql_public, provider, consumer, crm` again and `crm.space_orders` returns 200. PATCH `/postgrest` `db_schema` returned 403 for this CLI account, so the dashboard Exposed schemas still omit `crm`. An Owner must add `crm` there (or config-push `[api].schemas`); otherwise the next platform role sync can drop it again.
 
 Skip `001_create_space_core.sql` on this project.
 

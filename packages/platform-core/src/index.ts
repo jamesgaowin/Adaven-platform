@@ -65,6 +65,14 @@ export type { SpaceInvitation } from './invitations';
 export { registerWithInvitation } from './invite-register';
 
 export {
+  savePendingInviteContext,
+  readPendingInviteContext,
+  clearPendingInviteContext,
+  resolveRouteAfterAuth,
+} from './invite-context';
+export type { PendingInviteContext } from './invite-context';
+
+export {
   getSpaceMembers,
   removeSpaceMember,
   setSpaceMemberAdmin,

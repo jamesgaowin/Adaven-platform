@@ -15,9 +15,19 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
-import { getCurrentUser, getUserSpaces, signOut, isAuthenticated, getPlatformClient } from '@adaven/platform-core';
-import { getPendingInvitationsForUser, acceptInvitation, declineInvitation, SpaceInvitation } from '@adaven/platform-core';
-import { initializeAuthCache } from '@adaven/platform-core';
+import {
+  getCurrentUser,
+  getUserSpaces,
+  signOut,
+  isAuthenticated,
+  getPlatformClient,
+  getPendingInvitationsForUser,
+  acceptInvitation,
+  declineInvitation,
+  initializeAuthCache,
+  clearPendingInviteContext,
+  type SpaceInvitation,
+} from '@adaven/platform-core';
 import { showToast } from '../lib/toast';
 import { confirmDestructive, confirmThen } from '../lib/alertWeb';
 import { filterToAllowedSpaces, getProductUi } from '../product';
@@ -101,9 +111,11 @@ export default function SetupHouseholdScreen() {
         return;
       }
 
-      // 始终优先显示创建模式（首位展示创建新家庭）
-      // 如果有邀请，可以通过按钮切换到邀请模式
-      setMode('create');
+      // Prefer accepting pending invites; only default to create when none exist.
+      setMode(invitations.length > 0 ? 'invite' : 'create');
+      if (invitations.length === 1) {
+        setSelectedInvitation(invitations[0]);
+      }
     } catch (error) {
       console.error('Error loading invitations:', error);
       setMode('create');
@@ -121,14 +133,13 @@ export default function SetupHouseholdScreen() {
         setAccepting(false);
         return;
       }
-      
-      // 更新缓存
+      clearPendingInviteContext();
+
       const { getCurrentUser, getCurrentSpace } = await import('@adaven/platform-core');
       const updatedUser = await getCurrentUser(true);
       const updatedSpace = updatedUser ? await getCurrentSpace(true) : null;
       await initializeAuthCache(updatedUser, updatedSpace);
-      
-      // 接受邀请后直接跳转，不显示 Alert（更流畅的体验）
+
       setAccepting(false);
       router.replace('/');
     } catch (error) {

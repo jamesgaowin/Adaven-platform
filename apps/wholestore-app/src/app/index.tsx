@@ -5,8 +5,8 @@ import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
 import {
   getCurrentSpace,
-  getPendingInvitationsForUser,
   isAuthenticated,
+  resolveRouteAfterAuth,
 } from '@adaven/platform-core';
 import { showToast } from '@adaven/platform-ui';
 import { listDealers, listOrders, listSkus } from '@/lib/provider';
@@ -36,10 +36,9 @@ export default function IndexScreen() {
         router.replace('/login');
         return;
       }
-      const invitations = await getPendingInvitationsForUser();
       const space = await getCurrentSpace(true);
       if (!space) {
-        router.replace(invitations.length > 0 ? '/handle-invitations' : '/setup-space');
+        router.replace((await resolveRouteAfterAuth()) as never);
         return;
       }
       if (typeof window !== 'undefined') {

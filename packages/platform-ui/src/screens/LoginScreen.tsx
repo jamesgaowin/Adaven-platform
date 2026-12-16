@@ -15,7 +15,14 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
-import { signIn, verifyEmailOtp, resendEmailOtp } from '@adaven/platform-core';
+import {
+  signIn,
+  verifyEmailOtp,
+  resendEmailOtp,
+  savePendingInviteContext,
+  resolveRouteAfterAuth,
+  readPendingInviteContext,
+} from '@adaven/platform-core';
 import { showToast } from '../lib/toast';
 import { EmailCodeStep } from './EmailCodeStep';
 import { ThirdPartyAuthButtons } from '../ThirdPartyAuthButtons';
@@ -43,6 +50,13 @@ export default function LoginScreen() {
     const raw = params.email;
     const emailParam = Array.isArray(raw) ? raw[0] : raw;
     if (emailParam) setEmail(String(emailParam));
+    const inviteId = (params.inviteId ?? '').trim();
+    if (inviteId) {
+      savePendingInviteContext({
+        inviteId,
+        email: emailParam ? String(emailParam) : undefined,
+      });
+    }
     checkExistingSession();
   }, [params]);
 
@@ -82,19 +96,8 @@ export default function LoginScreen() {
         router.replace(t ? { pathname: '/dealer-join', params: { token: t } } : '/dealer-join');
         return;
       }
-      // 已登录且带邀请：进接受队列，勿直接踢回首页
-      if ((params.inviteId ?? '').trim()) {
-        router.replace('/handle-invitations');
-        return;
-      }
-      try {
-        const { getPendingInvitationsForUser } = await import('@adaven/platform-core');
-        if ((await getPendingInvitationsForUser()).length > 0) {
-          router.replace('/handle-invitations');
-          return;
-        }
-      } catch (_) {}
-            router.replace('/');
+      // 已登录：优先邀请队列 / 已存 invite 上下文
+      router.replace((await resolveRouteAfterAuth()) as never);
     } catch (_) {}
   };
 
@@ -124,18 +127,20 @@ export default function LoginScreen() {
       router.replace(t ? { pathname: '/dealer-join', params: { token: t } } : '/dealer-join');
       return;
     }
-    if ((params.inviteId ?? '').trim()) {
-      router.replace('/handle-invitations');
-      return;
-    }
+    const inviteCtx = readPendingInviteContext();
     try {
-      const { getPendingInvitationsForUser } = await import('@adaven/platform-core');
-      if ((await getPendingInvitationsForUser()).length > 0) {
-        router.replace('/handle-invitations');
-        return;
+      const { getCurrentUser } = await import('@adaven/platform-core');
+      const u = await getCurrentUser(true);
+      const authEmail = (u?.email || '').toLowerCase();
+      if (inviteCtx?.email && authEmail && inviteCtx.email !== authEmail) {
+        showToast(
+          `This invitation is for ${inviteCtx.email}. You signed in as ${authEmail}. Use the invited Google/email account.`,
+          'error',
+          5000
+        );
       }
     } catch (_) {}
-    router.replace('/');
+    router.replace((await resolveRouteAfterAuth()) as never);
   };
 
   const handleLogin = async () => {
@@ -296,6 +301,8 @@ export default function LoginScreen() {
                         ...(params.token ? { token: params.token } : {}),
                         ...(params.firmClientId ? { firmClientId: params.firmClientId } : {}),
                         ...(params.email ? { email: params.email } : {}),
+                        ...(params.inviteId ? { inviteId: params.inviteId } : {}),
+                        ...(email.trim() ? { email: email.trim() } : {}),
                       },
                     })
                   }
@@ -462,6 +469,8 @@ export default function LoginScreen() {
                     ...(params.token ? { token: params.token } : {}),
                     ...(params.firmClientId ? { firmClientId: params.firmClientId } : {}),
                     ...(params.email ? { email: params.email } : {}),
+                    ...(params.inviteId ? { inviteId: params.inviteId } : {}),
+                    ...(email.trim() ? { email: email.trim() } : {}),
                   },
                 })
               }

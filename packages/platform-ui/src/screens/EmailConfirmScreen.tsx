@@ -3,7 +3,32 @@ import { ActivityIndicator, StyleSheet, Text, TouchableOpacity, View } from 'rea
 import { useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import * as Linking from 'expo-linking';
-import { getPlatformClient } from '@adaven/platform-core';
+import {
+  getPlatformClient,
+  resolveRouteAfterAuth,
+  readPendingInviteContext,
+} from '@adaven/platform-core';
+import { showToast } from '../lib/toast';
+
+async function goAfterAuthSuccess(routerReplace: (href: never) => void) {
+  const ctx = readPendingInviteContext();
+  try {
+    const {
+      data: { user },
+    } = await getPlatformClient().auth.getUser();
+    const authEmail = (user?.email || '').toLowerCase().trim();
+    if (ctx?.email && authEmail && ctx.email !== authEmail) {
+      showToast(
+        `This invitation is for ${ctx.email}. You signed in as ${authEmail}. Use the invited Google/email account.`,
+        'error',
+        5500
+      );
+    }
+  } catch {
+    // ignore
+  }
+  routerReplace((await resolveRouteAfterAuth()) as never);
+}
 
 type ConfirmStatus = 'verifying' | 'success' | 'error';
 
@@ -127,7 +152,7 @@ export default function EmailConfirmScreen() {
           data: { session },
         } = await supabase.auth.getSession();
         if (session?.user && !cancelled) {
-          router.replace('/');
+          await goAfterAuthSuccess((href) => router.replace(href));
           return;
         }
       } catch {
@@ -161,7 +186,7 @@ export default function EmailConfirmScreen() {
             data: { session },
           } = await supabase.auth.getSession();
           if (session?.user) {
-            if (!cancelled) router.replace('/');
+            if (!cancelled) await goAfterAuthSuccess((href) => router.replace(href));
             return;
           }
           throw new Error('This confirmation link is missing its return path.');
@@ -174,7 +199,15 @@ export default function EmailConfirmScreen() {
 
         // New invitees: email already verified by this link — complete profile (no OTP).
         if (type === 'invite') {
-          router.replace({ pathname: '/register', params: { fromInvite: '1' } });
+          const ctx = readPendingInviteContext();
+          router.replace({
+            pathname: '/register',
+            params: {
+              fromInvite: '1',
+              ...(ctx?.inviteId ? { inviteId: ctx.inviteId } : {}),
+              ...(ctx?.email ? { email: ctx.email } : {}),
+            },
+          } as never);
           return;
         }
 
@@ -185,7 +218,7 @@ export default function EmailConfirmScreen() {
           router.replace(loginRouteWithEmail(user?.email || emailParam) as never);
           return;
         }
-        router.replace('/');
+        await goAfterAuthSuccess((href) => router.replace(href));
         return;
       } catch (error) {
         if (cancelled) return;
@@ -196,7 +229,7 @@ export default function EmailConfirmScreen() {
             data: { session },
           } = await supabase.auth.getSession();
           if (session?.user) {
-            router.replace('/');
+            await goAfterAuthSuccess((href) => router.replace(href));
             return;
           }
         } catch {
