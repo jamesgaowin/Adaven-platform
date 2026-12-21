@@ -12663,7 +12663,7 @@
 - 当前版本 2.7.5，iOS Build 62，Android versionCode 81。升到 2.7.6 / iOS 63 / Android 82，然后提交推送、EAS production 构建、Vouchap Web Direct Upload。
 
 **Assistant（实现后说明 / 本轮结论）**  
-- 版本文件已改。提交、EAS 与 Web 发布结果见本轮后续记录。
+- 版本已升到 **2.7.6**，iOS Build **63**，Android versionCode **82**。已提交并推送 `发布版本号 2.7.6 (Build 63)`。EAS production 已提交：Android `e06d38f0-6998-4153-83d9-43bff51ef001`，iOS `3b987110-e686-48e5-9d31-33e2dd2d5a57`。Web 已 Direct Upload 到 Pages `vouchap`，预览 `https://3a032ead.vouchap.pages.dev`，生产 `https://vouchap.aim.link` 返回登录页。
 
 **关联**  
 - `apps/vouchap-app/package.json`  
