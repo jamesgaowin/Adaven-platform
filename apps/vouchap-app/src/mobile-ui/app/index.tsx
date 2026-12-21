@@ -825,6 +825,20 @@ export default function HomeScreen() {
     })();
   };
 
+  const handleUnifiedEntryPress = () => {
+    void (async () => {
+      if (currentSpace?.kind === 'consumer' && currentSpace.id) {
+        const ok = await preflightRecognitionOrAlert(currentSpace.id, router, {
+          onSwitchSpace: () => {
+            void openSpaceSwitch();
+          },
+        });
+        if (!ok) return;
+      }
+      router.push('/chat-to-log?type=unified');
+    })();
+  };
+
   // 认证 / 当前空间加载中：用占位替代全白屏（登录后曾出现 isLoggedIn 已 true 但 currentSpace 未就绪的长期空白）
   if (isLoggedIn === null) {
     return (
@@ -1010,22 +1024,16 @@ export default function HomeScreen() {
               Balance Clarity.
             </Text>
             <View style={[styles.iconContainer, { marginTop: sloganBlockMarginBottom }]}>
-              <View style={[styles.circle, { width: mainCircleSize, height: mainCircleSize, borderRadius: mainCircleSize / 2 }]}>
+              <TouchableOpacity
+                style={[styles.circle, { width: mainCircleSize, height: mainCircleSize, borderRadius: mainCircleSize / 2 }]}
+                onPress={handleUnifiedEntryPress}
+                activeOpacity={0.8}
+                accessibilityLabel="Chat to log"
+              >
                 <View style={styles.iconCenter}>
-                  <Ionicons name="camera" size={mainCircleSize * 0.4} color="#6C5CE7" />
+                  <Ionicons name="chatbubble-ellipses-outline" size={mainCircleSize * 0.36} color="#6C5CE7" />
                 </View>
-                <TouchableOpacity style={[styles.halfButton, styles.leftHalf]} onPress={() => handleCameraPress('invoice')} activeOpacity={0.8} disabled={isProcessing} />
-                <TouchableOpacity style={[styles.halfButton, styles.rightHalf]} onPress={() => handleCameraPress('receipt')} activeOpacity={0.8} disabled={isProcessing} />
-              </View>
-            </View>
-            <View style={styles.chatIconContainer}>
-              <View style={[styles.chatCircle, { width: chatCircleSize, height: chatCircleSize, borderRadius: chatCircleSize / 2 }]}>
-                <View style={styles.iconCenter}>
-                  <Ionicons name="chatbubble-outline" size={chatCircleSize * 0.4} color="#6C5CE7" />
-                </View>
-                <TouchableOpacity style={[styles.halfButton, styles.leftHalf]} onPress={() => handleChatPress('invoice')} activeOpacity={0.8} />
-                <TouchableOpacity style={[styles.halfButton, styles.rightHalf]} onPress={() => handleChatPress('receipt')} activeOpacity={0.8} />
-              </View>
+              </TouchableOpacity>
             </View>
           </>
         ) : null}

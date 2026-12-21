@@ -9,6 +9,7 @@ import { supabase } from './supabase';
 import { getCurrentUser } from './auth';
 import { getReceiptById, updateReceipt, saveReceipt } from './database';
 import { getLocalDateString } from './date-utils';
+import { parseSeriesDatesFromText } from './recurring-voucher-series';
 import type { Receipt, ReceiptItem, ReceiptStatus } from './types';
 
 export type ReuseTimeRef =
@@ -68,6 +69,26 @@ export type ReuseAttemptResult =
       patch?: ExpenseGroundingPatch;
     }
   /** History-anchored utterance but no safe base — do NOT invent a $0 draft. */
+  | { kind: 'unresolved'; explanation: string };
+
+/** Grounded history match before a draft is saved. Series reuse clones this base onto each date. */
+export type ExpenseHistoryResolution =
+  | { kind: 'none' }
+  | {
+      kind: 'base';
+      prior: Receipt;
+      sourceReceiptId: string;
+      intent: ReuseIntent;
+      explanation: string;
+      patch?: ExpenseGroundingPatch;
+    }
+  | {
+      kind: 'candidates';
+      intent: ReuseIntent;
+      candidates: PriorExpenseCandidate[];
+      explanation: string;
+      patch?: ExpenseGroundingPatch;
+    }
   | { kind: 'unresolved'; explanation: string };
 
 const DEFAULT_REUSE_FIELDS: ReuseField[] = [
@@ -200,9 +221,60 @@ const TOPIC_SYNONYM_GROUPS: string[][] = [
   ['网费', '宽带', 'internet', 'wifi', 'broadband'],
   ['水电', '水费', '电费', 'utilities', 'utility'],
   ['物业', '管理费', 'condo fee', 'strata', 'hoa'],
+  ['车险', '汽车保险', '车辆保险', 'car insurance', 'auto insurance', 'vehicle insurance'],
   ['保险', 'insurance'],
   ['话费', '手机费', 'phone', 'mobile'],
 ];
+
+const RECURRING_TOPIC_RE =
+  /房租|租金|rent|网费|宽带|internet|水电|水费|电费|物业|车险|汽车保险|车辆保险|保险|insurance|话费|手机费|condo|strata|hoa|utilities|car\s+insurance|auto\s+insurance/i;
+
+function topicGroupsInText(text: string): number[] {
+  const raw = normalizeHint(text);
+  if (!raw) return [];
+  const hits: number[] = [];
+  TOPIC_SYNONYM_GROUPS.forEach((group, index) => {
+    if (group.some((g) => raw.includes(normalizeHint(g)))) hits.push(index);
+  });
+  // "车险" is more specific than generic "保险".
+  if (hits.includes(4) && hits.includes(5)) return hits.filter((i) => i !== 5);
+  return hits;
+}
+
+function candidateTopicBlob(c: { supplierName?: string; matchReason?: string; patternLabel?: string }): string {
+  return [c.supplierName, c.matchReason, c.patternLabel].filter(Boolean).join(' ');
+}
+
+export function candidateMatchesUtteranceTopic(utterance: string, candidateBlob: string): boolean {
+  const wanted = topicGroupsInText(utterance);
+  if (wanted.length === 0) return true;
+  const got = topicGroupsInText(candidateBlob);
+  const insuranceLike = (groups: number[]) => groups.includes(4) || groups.includes(5);
+  if (got.length === 0) {
+    const hints = wanted.flatMap((i) => TOPIC_SYNONYM_GROUPS[i].map((g) => normalizeHint(g)));
+    if (wanted.includes(4)) hints.push('insurance', '保险');
+    return hints.some((h) => normalizeHint(candidateBlob).includes(h));
+  }
+  if (insuranceLike(wanted) && insuranceLike(got)) return true;
+  return wanted.some((i) => got.includes(i));
+}
+
+function inferAmountPatchFromUtterance(text: string): ExpenseGroundingPatch['adjust'] | null {
+  const raw = text || '';
+  const absolute =
+    raw.match(/(?:涨成了?|涨到|变成|改为|改成|调整为|increase(?:d)?\s+to|now)\s*[\$￥]?\s*(\d+(?:\.\d{1,2})?)/i) ||
+    raw.match(/(\d+(?:\.\d{1,2})?)\s*(?:刀|元|块|加元|CAD|USD)/i);
+  if (absolute) {
+    const value = Number(absolute[1]);
+    if (Number.isFinite(value) && value > 0) return { totalAmount: { op: 'set', value } };
+  }
+  const relativeAdd = raw.match(/(?:涨了?|增加|多付|上调|increase(?:d)?\s+by|\+)\s*[\$￥]?\s*(\d+(?:\.\d{1,2})?)/i);
+  if (relativeAdd && !/涨成|涨到|变成|改为|改成/.test(raw)) {
+    const value = Number(relativeAdd[1]);
+    if (Number.isFinite(value) && value > 0) return { totalAmount: { op: 'add', value } };
+  }
+  return null;
+}
 
 function expandTopicHints(hint: string): string[] {
   const base = normalizeHint(hint);
@@ -536,12 +608,94 @@ export async function createReceiptFromPrior(
   return getReceiptById(id);
 }
 
+/**
+ * Fast heuristic history match for recurring series templates.
+ * Does not call the model, and does not collapse a series into one cloned expense.
+ */
+export async function findBestPriorExpenseForUtterance(
+  text: string,
+  options?: { spaceId?: string },
+): Promise<Receipt | null> {
+  const raw = (text || '').trim();
+  if (!raw) return null;
+  const user = await getCurrentUser(true);
+  const spaceId = options?.spaceId || user?.currentSpaceId || user?.spaceId || '';
+  if (!spaceId) return null;
+
+  const intent = detectReuseIntent(raw);
+  const hint = intent.payeeHint || raw;
+  const hints = expandTopicHints(hint);
+  if (RECURRING_TOPIC_RE.test(raw)) {
+    for (const group of TOPIC_SYNONYM_GROUPS) {
+      if (group.some((g) => raw.toLowerCase().includes(g.toLowerCase()))) {
+        for (const g of group) hints.push(normalizeHint(g));
+      }
+    }
+  }
+  const uniqueHints = [...new Set(hints.filter(Boolean))];
+  if (uniqueHints.length === 0 && !intent.isReuse && !RECURRING_TOPIC_RE.test(raw)) return null;
+
+  const start = new Date();
+  start.setMonth(start.getMonth() - 8);
+  const startStr = getLocalDateString(start);
+  const { data, error } = await supabase
+    .from('receipts')
+    .select(
+      `
+      id, date, total_amount, currency, account_id, entity_id, status,
+      entities (id, name),
+      accounts (id, name),
+      receipt_items (name, item_alias)
+    `,
+    )
+    .eq('space_id', spaceId)
+    .in('status', ['confirmed', 'pending'])
+    .gte('date', startStr)
+    .order('date', { ascending: false })
+    .limit(60);
+
+  if (error) {
+    console.warn('[expense-history-reuse] series template query failed:', error.message);
+    return null;
+  }
+
+  const scored: Array<PriorExpenseCandidate & { status: string }> = [];
+  for (const row of (data || []) as Array<ReceiptRowLite & { status?: string }>) {
+    if (!(Number(row.total_amount) > 0)) continue;
+    const payee = entityName(row);
+    const itemsBlob = itemNamesBlob(row);
+    const payeeScore = bestHintScore(payee, uniqueHints);
+    const itemScore = bestHintScore(itemsBlob, uniqueHints);
+    const score = Math.max(payeeScore, itemScore);
+    if (score < 0.45) continue;
+    scored.push({
+      receiptId: row.id,
+      date: row.date,
+      supplierName: payee || itemsBlob.split(' | ')[0] || 'Unknown',
+      totalAmount: Number(row.total_amount) || 0,
+      currency: row.currency || undefined,
+      accountId: row.account_id || undefined,
+      accountName: accountName(row) || undefined,
+      score: score + (row.status === 'confirmed' ? 0.08 : 0),
+      matchReason: `Matched prior expense on ${row.date}`,
+      status: row.status || '',
+    });
+  }
+
+  scored.sort((a, b) => b.score - a.score || b.date.localeCompare(a.date));
+  const top = scored[0];
+  if (!top) return null;
+  return getReceiptById(top.receiptId);
+}
+
 /** Whether the utterance likely needs history grounding (reuse / relative change / recurring topic). */
-export function shouldTryHistoryGrounding(text: string): boolean {
+export function shouldTryHistoryGrounding(text: string, options?: { allowSeries?: boolean }): boolean {
   const t = (text || '').trim();
   if (!t) return false;
-  // Bounded or incomplete recurring series must not collapse into one cloned expense.
+  // Single-expense chat must not collapse a series into one cloned receipt.
+  // Series recognition may still ground the shared template from history.
   if (
+    !options?.allowSeries &&
     /每周|每星期|双周|每两周|每月|每个月|按月|每季|每个季度|共\s*\d+\s*笔|一共\s*\d+|连续\s*\d+\s*(?:个)?月|weekly|bi-?weekly|every\s+month|monthly|quarterly|every\s+quarter|\d+\s+payments/i.test(
       t,
     )
@@ -549,10 +703,7 @@ export function shouldTryHistoryGrounding(text: string): boolean {
     return false;
   }
   if (detectReuseIntent(t).isReuse) return true;
-  const topic =
-    /房租|租金|rent|网费|宽带|internet|水电|水费|电费|物业|保险|insurance|话费|手机费|condo|strata|hoa|utilities/i.test(
-      t
-    );
+  const topic = RECURRING_TOPIC_RE.test(t);
   const relative =
     /涨|降|少付|多付|增加|减少|上调|下调|increase|decrease|raise|lower|\+\s*\d|-\s*\d/i.test(t);
   const timeAnchor = /上月|上个月|上次|last\s+month|last\s+time|本月|这个月|自动(支付|扣款|付款)|auto.?pay|\d{1,2}\s*月/i.test(
@@ -663,13 +814,25 @@ export function explainCandidate(c: PriorExpenseCandidate): string {
  * - candidates → UI picker (patches preserved)
  * - unresolved → show message; do NOT invent $0
  */
-export async function tryReuseExpenseFromText(
+/** Already-logged bills are missing a field; fill that field, do not clone a new bill. */
+export function isExistingPaymentPatchUtterance(text: string): boolean {
+  const raw = text || '';
+  const mentionsPayment = /支付账户|付款账户|支付方式|付款方式|payment account|payment method/i.test(raw);
+  const missingOrFill = /没有记录|没记|未记|缺少|漏了|忘了|补充|补上|补全|fill in|missing/i.test(raw);
+  const alreadyLogged = /之前记录|已经记录|已记录|记过|已有的|现有|之前的|recorded|already logged/i.test(raw);
+  const sameAsBefore = /一样|相同|照旧|仍是|仍然|same as|still the same/i.test(raw);
+  if (!mentionsPayment || !missingOrFill) return false;
+  return alreadyLogged || sameAsBefore || /新一年|这组|这些|这几笔/.test(raw);
+}
+
+export async function resolveExpenseHistoryReuse(
   text: string,
-  options?: { spaceId?: string; autoApplyMinScore?: number }
-): Promise<ReuseAttemptResult> {
+  options?: { spaceId?: string; allowSeries?: boolean }
+): Promise<ExpenseHistoryResolution> {
   const raw = (text || '').trim();
   if (!raw) return { kind: 'none' };
-  if (!shouldTryHistoryGrounding(raw)) return { kind: 'none' };
+  if (isExistingPaymentPatchUtterance(raw)) return { kind: 'none' };
+  if (!shouldTryHistoryGrounding(raw, { allowSeries: options?.allowSeries })) return { kind: 'none' };
 
   const user = await getCurrentUser(true);
   const spaceId = options?.spaceId || user?.currentSpaceId || user?.spaceId || '';
@@ -686,7 +849,7 @@ export async function tryReuseExpenseFromText(
   for (const c of [...pool, ...patternHits]) {
     if (!byId.has(c.receiptId)) byId.set(c.receiptId, c);
   }
-  const candidates = Array.from(byId.values());
+  let candidates = Array.from(byId.values());
 
   if (candidates.length === 0) {
     if (intent.isReuse || /涨|降|increase|decrease/i.test(raw)) {
@@ -717,6 +880,23 @@ export async function tryReuseExpenseFromText(
     }
   }
 
+  const topicHints = topicGroupsInText(raw);
+  if (topicHints.length > 0) {
+    candidates = candidates.filter((c) => candidateMatchesUtteranceTopic(raw, candidateTopicBlob(c)));
+    if (candidates.length === 0) {
+      // Explicit new total can be recognized without cloning an unrelated bill such as rent.
+      if (inferAmountPatchFromUtterance(raw)?.totalAmount?.op === 'set') return { kind: 'none' };
+      if (intent.isReuse || /涨|降|increase|decrease/i.test(raw)) {
+        return {
+          kind: 'unresolved',
+          explanation:
+            'Could not find a prior expense of the same type to base this on. Log the full amount once, then reuse next time.',
+        };
+      }
+      return { kind: 'none' };
+    }
+  }
+
   const { selectGroundedExpenseDecision } = await import('./gemini');
   const modelDecision = await selectGroundedExpenseDecision(
     raw,
@@ -734,6 +914,10 @@ export async function tryReuseExpenseFromText(
   );
 
   const patch = patchFromModel(modelDecision);
+  const inferredAdjust = inferAmountPatchFromUtterance(raw);
+  if (inferredAdjust?.totalAmount) {
+    patch.adjust = { ...(patch.adjust || {}), totalAmount: inferredAdjust.totalAmount };
+  }
   const allowedIds = new Set(candidates.map((c) => c.receiptId));
 
   if (modelDecision.decision === 'new') {
@@ -761,15 +945,22 @@ export async function tryReuseExpenseFromText(
       };
     }
     if (picked.length === 1) {
-      const receipt = await createReceiptFromPrior(picked[0].receiptId, intent, patch);
-      if (!receipt) {
+      const prior = await getReceiptById(picked[0].receiptId);
+      if (!prior) {
         return { kind: 'unresolved', explanation: 'Failed to build draft from the matched expense.' };
       }
+      const priorBlob = `${prior.supplierName} ${(prior.items || []).map((it) => `${it.name} ${it.itemAlias || ''}`).join(' ')}`;
+      if (!candidateMatchesUtteranceTopic(raw, priorBlob)) {
+        return inferAmountPatchFromUtterance(raw)?.totalAmount?.op === 'set'
+          ? { kind: 'none' }
+          : { kind: 'unresolved', explanation: 'The matched history is a different expense type. Please name the bill again or enter the full total.' };
+      }
       return {
-        kind: 'applied',
-        receipt,
+        kind: 'base',
+        prior,
         sourceReceiptId: picked[0].receiptId,
-        explanation: explainGroundedApply(picked[0], patch, receipt.totalAmount),
+        intent,
+        explanation: explainGroundedApply(picked[0], patch, applyAmountAdjust(Number(prior.totalAmount) || 0, patch.adjust?.totalAmount)),
         patch,
       };
     }
@@ -810,13 +1001,17 @@ export async function tryReuseExpenseFromText(
     );
     if (heuristic.length === 1 || (heuristic[0] && heuristic[0].score >= 0.85)) {
       const top = heuristic[0];
-      const receipt = await createReceiptFromPrior(top.receiptId, intent, patch);
-      if (receipt) {
+      const prior = await getReceiptById(top.receiptId);
+      const priorBlob = prior
+        ? `${prior.supplierName} ${(prior.items || []).map((it) => `${it.name} ${it.itemAlias || ''}`).join(' ')}`
+        : '';
+      if (prior && candidateMatchesUtteranceTopic(raw, priorBlob)) {
         return {
-          kind: 'applied',
-          receipt,
+          kind: 'base',
+          prior,
           sourceReceiptId: top.receiptId,
-          explanation: explainGroundedApply(top, patch, receipt.totalAmount),
+          intent,
+          explanation: explainGroundedApply(top, patch, applyAmountAdjust(Number(prior.totalAmount) || 0, patch.adjust?.totalAmount)),
           patch,
         };
       }
@@ -839,16 +1034,42 @@ export async function tryReuseExpenseFromText(
   }
 
   const base = candidates.find((c) => c.receiptId === baseId)!;
-  const receipt = await createReceiptFromPrior(baseId, intent, patch);
+  const prior = await getReceiptById(baseId);
+  if (!prior) {
+    return { kind: 'unresolved', explanation: 'Failed to build draft from the matched expense.' };
+  }
+  const priorBlob = `${prior.supplierName} ${(prior.items || []).map((it) => `${it.name} ${it.itemAlias || ''}`).join(' ')}`;
+  if (!candidateMatchesUtteranceTopic(raw, priorBlob)) {
+    return inferAmountPatchFromUtterance(raw)?.totalAmount?.op === 'set'
+      ? { kind: 'none' }
+      : { kind: 'unresolved', explanation: 'The matched history is a different expense type. Please name the bill again or enter the full total.' };
+  }
+  return {
+    kind: 'base',
+    prior,
+    sourceReceiptId: baseId,
+    intent,
+    explanation: explainGroundedApply(base, patch, applyAmountAdjust(Number(prior.totalAmount) || 0, patch.adjust?.totalAmount)),
+    patch,
+  };
+}
+
+export async function tryReuseExpenseFromText(
+  text: string,
+  options?: { spaceId?: string; autoApplyMinScore?: number }
+): Promise<ReuseAttemptResult> {
+  const resolved = await resolveExpenseHistoryReuse(text, { spaceId: options?.spaceId });
+  if (resolved.kind !== 'base') return resolved;
+  const receipt = await createReceiptFromPrior(resolved.sourceReceiptId, resolved.intent, resolved.patch);
   if (!receipt) {
     return { kind: 'unresolved', explanation: 'Failed to build draft from the matched expense.' };
   }
   return {
     kind: 'applied',
     receipt,
-    sourceReceiptId: baseId,
-    explanation: explainGroundedApply(base, patch, receipt.totalAmount),
-    patch,
+    sourceReceiptId: resolved.sourceReceiptId,
+    explanation: resolved.explanation,
+    patch: resolved.patch,
   };
 }
 
@@ -983,6 +1204,287 @@ export async function buildHistoryContextSnippetForPrompt(spaceId: string, limit
   } catch {
     return '';
   }
+}
+
+export type ExpenseBackfillResult =
+  | { kind: 'ready'; template: Receipt; missingDates: string[]; existingMonths: string[] }
+  | { kind: 'none_missing'; existingMonths: string[] }
+  | { kind: 'unresolved'; explanation: string };
+
+/** Find same-topic expenses in a window and return months that still need a record. */
+export async function planExpenseBackfill(opts: {
+  topic: string;
+  startDate: string;
+  endDate: string;
+  spaceId?: string;
+}): Promise<ExpenseBackfillResult> {
+  const user = await getCurrentUser(true);
+  const spaceId = opts.spaceId || user?.currentSpaceId || user?.spaceId || '';
+  if (!spaceId) return { kind: 'unresolved', explanation: 'No space selected.' };
+
+  const { data, error } = await supabase
+    .from('receipts')
+    .select(
+      `
+      id, date, total_amount, currency, account_id, entity_id, status,
+      entities (id, name),
+      accounts (id, name),
+      receipt_items (name, item_alias)
+    `,
+    )
+    .eq('space_id', spaceId)
+    .in('status', ['confirmed', 'pending'])
+    .gte('date', opts.startDate)
+    .lte('date', opts.endDate)
+    .order('date', { ascending: false })
+    .limit(80);
+  if (error) return { kind: 'unresolved', explanation: error.message };
+
+  const matched = ((data || []) as ReceiptRowLite[]).filter((row) => {
+    const blob = `${entityName(row)} ${itemNamesBlob(row)}`;
+    return candidateMatchesUtteranceTopic(opts.topic, blob);
+  });
+  let templateId = matched[0]?.id;
+  if (!templateId) {
+    const widerStart = new Date(`${opts.startDate}T00:00:00`);
+    widerStart.setFullYear(widerStart.getFullYear() - 2);
+    const { data: wider } = await supabase
+      .from('receipts')
+      .select(
+        `
+        id, date, total_amount, currency, account_id, entity_id, status,
+        entities (id, name),
+        accounts (id, name),
+        receipt_items (name, item_alias)
+      `,
+      )
+      .eq('space_id', spaceId)
+      .in('status', ['confirmed', 'pending'])
+      .gte('date', getLocalDateString(widerStart))
+      .order('date', { ascending: false })
+      .limit(80);
+    const widerMatched = ((wider || []) as ReceiptRowLite[]).filter((row) => {
+      const blob = `${entityName(row)} ${itemNamesBlob(row)}`;
+      return candidateMatchesUtteranceTopic(opts.topic, blob);
+    });
+    templateId = widerMatched[0]?.id;
+  }
+  if (!templateId) {
+    return {
+      kind: 'unresolved',
+      explanation: 'Could not find a prior expense of the same type to fill the missing months.',
+    };
+  }
+
+  const existingMonths = [...new Set(matched.map((row) => String(row.date).slice(0, 7)))];
+  const missingDates: string[] = [];
+  const start = new Date(`${opts.startDate}T00:00:00`);
+  const end = new Date(`${opts.endDate}T00:00:00`);
+  const cursor = new Date(start.getFullYear(), start.getMonth(), 1);
+  while (cursor <= end) {
+    const key = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, '0')}`;
+    if (!existingMonths.includes(key)) {
+      const templateDate = matched[0]?.date || `${opts.startDate}`;
+      const day = Math.min(Number(String(templateDate).slice(8, 10)) || 1, new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0).getDate());
+      missingDates.push(`${key}-${String(day).padStart(2, '0')}`);
+    }
+    cursor.setMonth(cursor.getMonth() + 1);
+  }
+
+  if (missingDates.length === 0) return { kind: 'none_missing', existingMonths };
+  const template = await getReceiptById(templateId);
+  if (!template) return { kind: 'unresolved', explanation: 'Matched history could not be loaded.' };
+  return { kind: 'ready', template, missingDates, existingMonths };
+}
+
+export type PaymentAccountPatchResult =
+  | { kind: 'updated'; count: number; accountName: string; topic: string; supplierName: string; amount: number; currency: string; startDate?: string; endDate?: string }
+  | { kind: 'already'; topic: string; count: number; startDate?: string; endDate?: string }
+  | { kind: 'need_account'; topic: string; count: number; accounts: Array<{ id: string; name: string }> }
+  | { kind: 'unresolved'; explanation: string };
+
+const PATCH_RECEIPT_SELECT = `
+  id, date, total_amount, currency, account_id, entity_id, status,
+  entities (id, name),
+  accounts (id, name),
+  receipt_items (name, item_alias)
+`;
+
+/** Fill the payment account on already logged same-topic expenses. Does not create rows or change amounts. */
+export async function applyExistingPaymentAccountPatch(opts: {
+  topic: string;
+  utterance: string;
+  accountHint?: string | null;
+  startDate?: string | null;
+  endDate?: string | null;
+}): Promise<PaymentAccountPatchResult> {
+  const user = await getCurrentUser(true);
+  const spaceId = user?.currentSpaceId || user?.spaceId || '';
+  const zh = /[\u4e00-\u9fff]/.test(opts.utterance || '');
+  const topic = shortPatchTopic(opts.topic, opts.utterance, zh);
+  if (!spaceId) {
+    return { kind: 'unresolved', explanation: zh ? '没有选中的空间。' : 'No space selected.' };
+  }
+
+  const parsed = parseSeriesDatesFromText(opts.utterance);
+  const startDate = opts.startDate || parsed.startDate;
+  const endDate = opts.endDate || parsed.endDate;
+  const { data, error } = await supabase
+    .from('receipts')
+    .select(PATCH_RECEIPT_SELECT)
+    .eq('space_id', spaceId)
+    .in('status', ['confirmed', 'pending'])
+    .gte('date', startDate || getLocalDateString(new Date(new Date().getFullYear() - 1, 0, 1)))
+    .lte('date', endDate || getLocalDateString(new Date(new Date().getFullYear() + 2, 11, 31)))
+    .order('date', { ascending: true })
+    .limit(80);
+  if (error) return { kind: 'unresolved', explanation: zh ? '查询已有记录失败。' : error.message };
+
+  const matched = ((data || []) as ReceiptRowLite[]).filter((row) => rowMatchesPatchTopic(row, opts));
+  if (matched.length === 0) {
+    const range = startDate && endDate ? (zh ? `${startDate} 至 ${endDate} ` : `${startDate} to ${endDate} `) : '';
+    return {
+      kind: 'unresolved',
+      explanation: zh ? `没有找到${range}已记录的${topic}。` : `No existing ${topic} records were found${range ? ` for ${range}` : ''}.`,
+    };
+  }
+
+  const missing = matched.filter((row) => !row.account_id || !accountName(row));
+  if (missing.length === 0) return { kind: 'already', topic, count: matched.length, startDate: startDate || undefined, endDate: endDate || undefined };
+
+  const cluster = newestMissingCluster(missing);
+  const targets = startDate && endDate ? missing : cluster.length ? cluster : missing;
+  const firstTargetDate = targets[0]?.date || startDate || '';
+  const { data: earlier } = await supabase
+    .from('receipts')
+    .select(PATCH_RECEIPT_SELECT)
+    .eq('space_id', spaceId)
+    .in('status', ['confirmed', 'pending'])
+    .lt('date', firstTargetDate)
+    .not('account_id', 'is', null)
+    .order('date', { ascending: false })
+    .limit(80);
+  const sourced = ((earlier || []) as ReceiptRowLite[]).filter((row) => row.account_id && accountName(row) && rowMatchesPatchTopic(row, opts));
+  const accountPool = sourced.length ? sourced : matched.filter((row) => row.account_id && accountName(row) && !targets.some((target) => target.id === row.id));
+  const accounts = uniqueAccounts(accountPool);
+  const hinted = opts.accountHint ? matchAccountHint(accounts, opts.accountHint) : null;
+  const chosen = hinted || (accounts.length === 1 ? accounts[0] : null);
+  if (!chosen) {
+    return { kind: 'need_account', topic, count: targets.length, accounts };
+  }
+
+  let updated = 0;
+  for (const row of targets) {
+    const { error: updateError } = await supabase
+      .from('receipts')
+      .update({ account_id: chosen.id })
+      .eq('id', row.id)
+      .eq('space_id', spaceId);
+    if (!updateError) updated += 1;
+  }
+  if (updated === 0) {
+    return { kind: 'unresolved', explanation: zh ? '支付账户没有写入成功。' : 'The payment account was not saved.' };
+  }
+  const sample = targets[0];
+  return {
+    kind: 'updated',
+    count: updated,
+    accountName: chosen.name,
+    topic,
+    supplierName: entityName(sample),
+    amount: Number(sample.total_amount) || 0,
+    currency: sample.currency || '',
+    startDate: startDate || undefined,
+    endDate: endDate || undefined,
+  };
+}
+
+function rowMatchesPatchTopic(row: ReceiptRowLite, opts: { topic: string; utterance: string }): boolean {
+  const blob = `${entityName(row)} ${itemNamesBlob(row)}`;
+  return candidateMatchesUtteranceTopic(opts.utterance || opts.topic, blob);
+}
+
+function shortPatchTopic(topic: string, utterance: string, zh: boolean): string {
+  const raw = (topic || '').trim();
+  if (raw && raw.length <= 12 && !/之前|补充|支付账户/.test(raw)) return raw;
+  if (/车辆保险|车险|car insurance|auto insurance/i.test(`${topic} ${utterance}`)) return zh ? '车辆保险' : 'car insurance';
+  return zh ? '这笔支出' : 'this expense';
+}
+
+function newestMissingCluster(rows: ReceiptRowLite[]): ReceiptRowLite[] {
+  const sorted = [...rows].sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  const groups: ReceiptRowLite[][] = [];
+  for (const row of sorted) {
+    const prev = groups[groups.length - 1];
+    const last = prev?.[prev.length - 1];
+    if (!last || !sameBillCluster(last, row) || monthsApart(last.date, row.date) > 1) {
+      groups.push([row]);
+    } else {
+      prev.push(row);
+    }
+  }
+  return groups.sort((a, b) => String(b[b.length - 1].date).localeCompare(String(a[a.length - 1].date)))[0] || [];
+}
+
+function sameBillCluster(a: ReceiptRowLite, b: ReceiptRowLite): boolean {
+  if (entityName(a) && entityName(b) && entityName(a) !== entityName(b)) return false;
+  return Math.abs(Number(a.total_amount) - Number(b.total_amount)) < 0.01;
+}
+
+function monthsApart(a: string, b: string): number {
+  const ay = Number(a.slice(0, 4));
+  const am = Number(a.slice(5, 7));
+  const by = Number(b.slice(0, 4));
+  const bm = Number(b.slice(5, 7));
+  return (by - ay) * 12 + (bm - am);
+}
+
+function uniqueAccounts(rows: ReceiptRowLite[]): Array<{ id: string; name: string }> {
+  const byId = new Map<string, string>();
+  for (const row of rows) {
+    if (!row.account_id) continue;
+    byId.set(row.account_id, accountName(row) || row.account_id);
+  }
+  return [...byId.entries()].map(([id, name]) => ({ id, name }));
+}
+
+function matchAccountHint(accounts: Array<{ id: string; name: string }>, hint: string): { id: string; name: string } | null {
+  const raw = normalizeHint(hint);
+  if (!raw) return null;
+  const hit = accounts.find((account) => {
+    const name = normalizeHint(account.name);
+    return name.includes(raw) || raw.includes(name) || raw.includes(account.id);
+  });
+  return hit || null;
+}
+
+export function explainPaymentAccountPatch(result: PaymentAccountPatchResult, utterance: string): string {
+  const zh = /[\u4e00-\u9fff]/.test(utterance || '');
+  if (result.kind === 'updated') {
+    const money = result.amount > 0 ? `${result.currency ? `${result.currency} ` : ''}${result.amount.toFixed(2)}` : '';
+    const who = result.supplierName || result.topic;
+    return zh
+      ? `已为${who}的${result.topic}补上支付账户 ${result.accountName}，共 ${result.count} 笔${money ? `，每笔 ${money}` : ''}。金额和日期没有改。`
+      : `Filled ${result.accountName} onto ${result.count} existing ${result.topic} record(s)${who ? ` for ${who}` : ''}${money ? `, ${money} each` : ''}. Amounts and dates were left unchanged.`;
+  }
+  if (result.kind === 'already') {
+    const range = result.startDate && result.endDate ? (zh ? `${result.startDate} 至 ${result.endDate} 的` : `${result.startDate} to ${result.endDate} `) : '';
+    return zh
+      ? `${range}${result.count} 笔${result.topic}都已经有支付账户，没有需要补充的记录。`
+      : `${result.count} ${range}${result.topic} records already have a payment account.`;
+  }
+  if (result.kind === 'need_account') {
+    if (result.accounts.length === 0) {
+      return zh
+        ? `找到 ${result.count} 笔没有支付账户的${result.topic}，但历史记录里没有可沿用的账户。要补哪一张卡？`
+        : `Found ${result.count} ${result.topic} records without a payment account, and no earlier account to copy. Which card should be used?`;
+    }
+    const names = result.accounts.map((account) => account.name).join(zh ? '、' : ', ');
+    return zh
+      ? `找到 ${result.count} 笔没有支付账户的${result.topic}。历史里有多张卡：${names}。要用哪一张？`
+      : `Found ${result.count} ${result.topic} records without a payment account. Earlier cards: ${names}. Which one should be used?`;
+  }
+  return result.explanation;
 }
 
 /** Lightweight audio → transcript for reuse intent (P1). */

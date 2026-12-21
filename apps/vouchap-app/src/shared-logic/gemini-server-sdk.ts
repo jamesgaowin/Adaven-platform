@@ -36,9 +36,16 @@ type GeminiContent = TextPart | InlineDataPart;
 type AiProxyGenerateResponse = {
   success: boolean;
   text?: string;
+  thoughts?: string;
   modelUsed?: string;
   provider?: AiProvider;
   error?: string;
+};
+
+export type GeminiThinkingConfig = {
+  includeThoughts?: boolean;
+  thinkingLevel?: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH';
+  thinkingBudget?: number;
 };
 
 type AiProxyListModelsResponse = {
@@ -55,10 +62,12 @@ function resolveInvokeProvider(override?: AiProvider): AiProvider | undefined {
 class ProxyLlmModel {
   private readonly model: string;
   private readonly provider: AiProvider | undefined;
+  private readonly thinkingConfig?: GeminiThinkingConfig;
 
-  constructor(model: string, provider: AiProvider | undefined) {
+  constructor(model: string, provider: AiProvider | undefined, thinkingConfig?: GeminiThinkingConfig) {
     this.model = model;
     this.provider = provider;
+    this.thinkingConfig = thinkingConfig;
   }
 
   async generateContent(contents: GeminiContent | GeminiContent[]) {
@@ -70,6 +79,9 @@ class ProxyLlmModel {
     };
     if (this.provider) {
       body.provider = this.provider;
+    }
+    if (this.thinkingConfig) {
+      body.thinkingConfig = this.thinkingConfig;
     }
     if (typeof __DEV__ !== 'undefined' && __DEV__) {
       let inlineChars = 0;
@@ -95,10 +107,14 @@ class ProxyLlmModel {
         ? payload.error.trim()
         : null;
     if (payload?.success && payload.text) {
+      if (payload.thoughts && typeof __DEV__ !== 'undefined' && __DEV__) {
+        console.log('[ai-proxy] intent thoughts', payload.thoughts.slice(0, 500));
+      }
       return {
         response: {
           text: () => payload.text as string,
         },
+        thoughts: payload.thoughts,
         modelUsed: payload.modelUsed,
         provider: payload.provider ?? this.provider,
       };
@@ -121,8 +137,8 @@ export class GoogleGenerativeAI {
     this.provider = resolveInvokeProvider(opts?.provider);
   }
 
-  getGenerativeModel(opts: { model: string }) {
-    return new ProxyLlmModel(opts.model, this.provider);
+  getGenerativeModel(opts: { model: string; thinkingConfig?: GeminiThinkingConfig }) {
+    return new ProxyLlmModel(opts.model, this.provider, opts.thinkingConfig);
   }
 }
 

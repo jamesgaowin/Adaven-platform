@@ -38,8 +38,8 @@ function isSettingsPage(pathname: string): boolean {
 /** 某些页面完全不显示 chat-to-log（右栏 + 气泡都关掉） */
 function isChatDisabledPath(pathname: string | null): boolean {
   if (!pathname) return false;
-  // Dashboard（首页）
-  if (pathname === '/' || pathname === '/index') return true;
+  // Firm dashboard stays without bookkeeping chat; Vouchap dashboard uses unified chat.
+  if ((pathname === '/' || pathname === '/index') && !isVouchap) return true;
   // 报税项目列表页：仅浏览，不支持 chat-to-log
   if (pathname === '/tax-filing' || pathname.startsWith('/tax-filing/service-catalog')) return true;
   return false;
@@ -56,6 +56,7 @@ function chatTypeFromPathname(pathname: string | null): ChatPanelType | null {
   if (pathname === '/receipts' || pathname.startsWith('/receipts/') || pathname.startsWith('/receipt-details/')) return 'receipt';
   if (pathname === '/receipt-items' || pathname.startsWith('/receipt-items/')) return 'receipt';
   if (pathname === '/invoices' || pathname.startsWith('/invoices/') || pathname.startsWith('/invoice-details/')) return 'invoice';
+  if (pathname === '/' || pathname === '/index') return 'unified';
   return null;
 }
 
@@ -126,6 +127,7 @@ function defaultChatOpen(pathname: string | null): boolean {
   // 费用、收入、库存列表页：默认打开右栏（Line items 除外：表格占宽，默认关闭右栏）
   if (pathname === '/receipts' || pathname.startsWith('/receipts/')) return true;
   if (pathname === '/invoices' || pathname.startsWith('/invoices/')) return true;
+  if ((pathname === '/' || pathname === '/index') && isVouchap) return true;
   // Clients 模块：默认打开右栏（Cody）
   if (pathname === '/firm/clients' || pathname.startsWith('/firm/clients/') || pathname.startsWith('/firm/client/')) return true;
   // 其他页面默认关闭
@@ -578,11 +580,11 @@ textarea:focus-within {
         <ChatPanelErrorBoundary
           resetKey={`${pathnameForType ?? ''}:${chatTypeFromPathname(pathnameForType) ?? chatType ?? 'receipt'}`}
         >
-          <WebChatPanel effectiveType={chatTypeFromPathname(pathnameForType) ?? chatType ?? 'receipt'} />
+          <WebChatPanel effectiveType={chatTypeFromPathname(pathnameForType) ?? chatType ?? 'unified'} />
         </ChatPanelErrorBoundary>
       )}
       {showSidebar && !chatDisabled && !chatOpen && isDesktopWeb && pathname !== '/chat-to-log' && !pathname?.startsWith('/receipts') && !pathname?.startsWith('/receipt-items') && !pathname?.startsWith('/invoices') && !pathname?.startsWith('/receipt-details') && !pathname?.startsWith('/invoice-details') && !pathname?.startsWith('/inbound-details') && !pathname?.startsWith('/outbound-details') && !isSettingsPage(pathname ?? '') && (
-        <WebChatFab type={chatTypeFromPathname(pathnameForType) ?? 'receipt'} />
+        <WebChatFab type={chatTypeFromPathname(pathnameForType) ?? 'unified'} />
       )}
       <ToastHost />
       <ConfirmModalHost />

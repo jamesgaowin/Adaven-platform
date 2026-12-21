@@ -23,7 +23,15 @@ import {
   recognizeVoucherFromText,
   transcribeAudioUtterance,
 } from './gemini';
-import type { GeminiReceiptResult, GeminiVoucherResult } from '@/types';
+import type { GeminiReceiptResult, GeminiVoucherResult, Receipt } from '@/types';
+import {
+  buildDraftFromPriorReceipt,
+  resolveExpenseHistoryReuse,
+  shouldTryHistoryGrounding,
+  type ExpenseGroundingPatch,
+  type PriorExpenseCandidate,
+  type ReuseIntent,
+} from './expense-history-reuse';
 import {
   assessSeriesCompleteness,
   buildClarificationQuestion,
@@ -44,7 +52,16 @@ export type RecurringLogKind = 'receipt' | 'invoice';
 export type RecurringLogRecognition =
   | { kind: 'single_expense'; result: GeminiReceiptResult }
   | { kind: 'single_income'; result: GeminiVoucherResult }
-  | { kind: 'series_expense'; results: GeminiReceiptResult[]; dates: string[]; language: SeriesLanguage }
+  | {
+      kind: 'series_expense';
+      results: GeminiReceiptResult[];
+      dates: string[];
+      language: SeriesLanguage;
+      /** Full cloned historical receipt; persist this instead of re-converting Gemini names. */
+      templateReceipt?: Receipt;
+      reuseExplanation?: string;
+      sourceReceiptId?: string;
+    }
   | { kind: 'series_income'; results: GeminiVoucherResult[]; dates: string[]; language: SeriesLanguage }
   | {
       kind: 'incomplete';
@@ -54,7 +71,18 @@ export type RecurringLogRecognition =
       draft: RecurringSeriesDraft;
       combinedText: string;
     }
-  | { kind: 'too_many'; message: string; language: SeriesLanguage; count?: number };
+  | { kind: 'too_many'; message: string; language: SeriesLanguage; count?: number }
+  | {
+      kind: 'reuse_candidates';
+      dates: string[];
+      language: SeriesLanguage;
+      intent: ReuseIntent;
+      candidates: PriorExpenseCandidate[];
+      explanation: string;
+      patch?: ExpenseGroundingPatch;
+      combinedText: string;
+    }
+  | { kind: 'reuse_unresolved'; explanation: string; language: SeriesLanguage };
 
 function geminiDevLog(...args: unknown[]) {
   if (typeof __DEV__ !== 'undefined' && __DEV__) console.log(...args);
@@ -125,6 +153,13 @@ A series is complete only when you can determine:
 AND either:
 - count (number of payments), OR
 - startDate AND endDate (YYYY-MM-DD)
+
+Interpret natural period phrases:
+- "12月起" / "starting December" → startDate that December
+- "新一年" / "一年" / "for a year" with monthly → 12 payments, or endDate 11 months after start
+- "明年11月" / "next November" → November of next year
+- "12月至明年11月" → that closed range
+- "这个月起一年" → start this month, 12 monthly payments
 
 Tense for count-only series (no explicit range):
 - past / already paid (交了, 付了, paid): tense="past" (today is the LAST entry)
@@ -246,6 +281,161 @@ async function recognizeSingle(kind: RecurringLogKind, text: string): Promise<Re
   return { kind: 'single_income', result: await recognizeVoucherFromText(text, 'invoice') };
 }
 
+function incompleteResult(
+  draft: RecurringSeriesDraft,
+  combined: string,
+  missing: SeriesMissingField[],
+): RecurringLogRecognition {
+  const language = draft.inputLanguage || detectInputLanguage(combined);
+  return {
+    kind: 'incomplete',
+    missing,
+    question: buildClarificationQuestion(missing, language),
+    language,
+    draft,
+    combinedText: combined,
+  };
+}
+
+function dayOfMonthFromReceipt(prior: Receipt | null | undefined): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(prior?.date || '');
+  if (!m) return null;
+  const day = Number(m[3]);
+  return day >= 1 && day <= 31 ? day : null;
+}
+
+function receiptDraftToGeminiResult(draft: Omit<Receipt, 'id'>, date: string): GeminiReceiptResult {
+  return {
+    supplierName: draft.supplierName,
+    date,
+    totalAmount: draft.totalAmount,
+    currency: draft.currency,
+    tax: draft.tax,
+    paymentAccountName: draft.account?.name,
+    items: (draft.items || []).map((item) => ({
+      name: item.name,
+      itemAlias: item.itemAlias,
+      categoryName: item.category?.name || 'Other',
+      attributionName: item.attribution?.name || 'Personal',
+      price: item.price,
+    })),
+    confidence: draft.confidence,
+  };
+}
+
+async function seriesFromCompleteDraft(
+  kind: RecurringLogKind,
+  combined: string,
+  draft: RecurringSeriesDraft,
+  completeness: Extract<ReturnType<typeof assessSeriesCompleteness>, { status: 'complete_range' | 'complete_count' }>,
+  parsedHint?: Record<string, unknown> | null,
+  listsHint?: Awaited<ReturnType<typeof loadLists>> | null,
+): Promise<RecurringLogRecognition> {
+  const language = draft.inputLanguage || detectInputLanguage(combined);
+  let working = completeness;
+  let parsed = parsedHint || null;
+  let lists = listsHint || null;
+
+  if (kind === 'receipt' && shouldTryHistoryGrounding(combined, { allowSeries: true })) {
+    const reuse = await resolveExpenseHistoryReuse(combined, { allowSeries: true });
+    if (reuse.kind === 'unresolved') {
+      return { kind: 'reuse_unresolved', explanation: reuse.explanation, language };
+    }
+    if (reuse.kind === 'candidates') {
+      const preview = expandCompleteSeries(working);
+      return {
+        kind: 'reuse_candidates',
+        dates: preview.ok ? preview.dates : [],
+        language,
+        intent: reuse.intent,
+        candidates: reuse.candidates,
+        explanation: reuse.explanation,
+        patch: reuse.patch,
+        combinedText: combined,
+      };
+    }
+    if (reuse.kind === 'base') {
+      if (!working.dayOfMonth) {
+        const day = dayOfMonthFromReceipt(reuse.prior);
+        if (day) working = { ...working, dayOfMonth: day };
+      }
+      const expanded = expandCompleteSeries(working);
+      if (!expanded.ok) {
+        if (expanded.reason === 'too_many') {
+          return { kind: 'too_many', message: tooManySeriesMessage(language, expanded.count), language, count: expanded.count };
+        }
+        return recognizeSingle(kind, combined);
+      }
+      const seriesPatch = reuse.patch
+        ? { ...reuse.patch, set: { ...(reuse.patch.set || {}), date: undefined } }
+        : undefined;
+      const templateReceipt = {
+        ...buildDraftFromPriorReceipt(reuse.prior, {
+          reuseFields: reuse.intent.reuseFields,
+          date: expanded.dates[0],
+          patch: seriesPatch,
+        }),
+        processedBy: 'history-reuse',
+      } as Receipt;
+      return {
+        kind: 'series_expense',
+        dates: expanded.dates,
+        language,
+        templateReceipt,
+        reuseExplanation: reuse.explanation,
+        sourceReceiptId: reuse.sourceReceiptId,
+        results: expanded.dates.map((date) => receiptDraftToGeminiResult(templateReceipt, date)),
+      };
+    }
+  }
+
+  if (kind !== 'receipt' && !parsed) {
+    lists = lists || (await loadLists(kind));
+    parsed = await callSeriesModel(buildSeriesPrompt({ kind, text: combined, today: getLocalDateString(), lists }));
+  } else if (kind === 'receipt' && !parsed) {
+    lists = lists || (await loadLists(kind));
+    parsed = await callSeriesModel(buildSeriesPrompt({ kind, text: combined, today: getLocalDateString(), lists }));
+  }
+
+  const expanded = expandCompleteSeries(working);
+  if (!expanded.ok) {
+    if (expanded.reason === 'too_many') {
+      return { kind: 'too_many', message: tooManySeriesMessage(language, expanded.count), language, count: expanded.count };
+    }
+    return recognizeSingle(kind, combined);
+  }
+
+  lists = lists || (await loadLists(kind));
+  parsed = parsed || {};
+  if (kind === 'receipt') {
+    const explicit = (() => {
+      const m = combined.match(/(?:涨成了?|涨到|变成|改为|改成|调整为)\s*[\$￥]?\s*(\d+(?:\.\d{1,2})?)/) ||
+        combined.match(/(\d+(?:\.\d{1,2})?)\s*(?:刀|元|块|加元|CAD|USD)/i);
+      return m ? Number(m[1]) : null;
+    })();
+    if (explicit && explicit > 0 && (Number(parsed.totalAmount) || 0) <= 0) {
+      parsed.totalAmount = explicit;
+    } else if (explicit && explicit > 0 && /涨成|涨到|变成|改为|改成|调整为/.test(combined)) {
+      parsed.totalAmount = explicit;
+    }
+    if ((!parsed.supplierName || parsed.supplierName === 'Unknown') && /车险|汽车保险|car insurance|auto insurance/i.test(combined)) {
+      parsed.supplierName = /[\u4e00-\u9fff]/.test(combined) ? '车险' : 'Car insurance';
+    }
+    return {
+      kind: 'series_expense',
+      dates: expanded.dates,
+      language,
+      results: expanded.dates.map((date) => templateExpense(parsed!, date, lists!)),
+    };
+  }
+  return {
+    kind: 'series_income',
+    dates: expanded.dates,
+    language,
+    results: expanded.dates.map((date) => templateIncome(parsed!, date, lists!)),
+  };
+}
+
 export async function recognizeRecurringLogFromText(
   text: string,
   kind: RecurringLogKind,
@@ -256,6 +446,12 @@ export async function recognizeRecurringLogFromText(
 
   const seriesLikely = looksLikeSeriesIntent(combined) || Boolean(priorDraft);
   if (!seriesLikely) return recognizeSingle(kind, combined);
+
+  const localDraft = mergeSeriesDraft(priorDraft || {}, draftFromModelAndText(null, combined), combined);
+  const localCompleteness = assessSeriesCompleteness(localDraft, combined);
+  if (localCompleteness.status === 'complete_range' || localCompleteness.status === 'complete_count') {
+    return seriesFromCompleteDraft(kind, combined, localDraft, localCompleteness);
+  }
 
   const today = getLocalDateString();
   const lists = await loadLists(kind);
@@ -273,38 +469,10 @@ export async function recognizeRecurringLogFromText(
     return recognizeSingle(kind, combined);
   }
   if (completeness.status === 'incomplete') {
-    return {
-      kind: 'incomplete',
-      missing: completeness.missing,
-      question: buildClarificationQuestion(completeness.missing, language),
-      language,
-      draft,
-      combinedText: combined,
-    };
+    return incompleteResult(draft, combined, completeness.missing);
   }
 
-  const expanded = expandCompleteSeries(completeness);
-  if (!expanded.ok) {
-    if (expanded.reason === 'too_many') {
-      return { kind: 'too_many', message: tooManySeriesMessage(language, expanded.count), language, count: expanded.count };
-    }
-    return recognizeSingle(kind, combined);
-  }
-
-  if (kind === 'receipt') {
-    return {
-      kind: 'series_expense',
-      dates: expanded.dates,
-      language,
-      results: expanded.dates.map((date) => templateExpense(parsed, date, lists)),
-    };
-  }
-  return {
-    kind: 'series_income',
-    dates: expanded.dates,
-    language,
-    results: expanded.dates.map((date) => templateIncome(parsed, date, lists)),
-  };
+  return seriesFromCompleteDraft(kind, combined, draft, completeness, parsed, lists);
 }
 
 export async function recognizeRecurringLogFromAudio(

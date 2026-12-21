@@ -3207,14 +3207,14 @@ Candidate expenses (ground truth — copy numbers only via ops on these rows):
 ${catalog}
 
 Rules:
-1. decision="reuse" when exactly one candidate is the clear base (e.g. rent / 房租 / same as last month / 涨价 referring to that bill). Set baseReceiptId to that id.
-2. decision="ambiguous" when 2+ candidates could match. List their ids in candidateReceiptIds (max 5). Still fill adjust/set if the utterance has relative changes.
-3. decision="new" only when the utterance is a brand-new purchase NOT based on any candidate (e.g. "coffee 5 dollars" with no history link).
+1. decision="reuse" when exactly one candidate is the clear base AND the same expense type (房租/rent ≠ 车险/car insurance ≠ 网费). Set baseReceiptId to that id.
+2. decision="ambiguous" only when the user is creating or copying ONE new expense and 2+ candidates of the SAME type could be the source. List their ids in candidateReceiptIds (max 5). If the user says already-logged records are missing a payment account and it should be filled from before, decision="new". Do not ask which month to copy.
+3. decision="new" when the utterance is a brand-new purchase, OR no candidate is the same expense type (e.g. user says 车险 but candidates are only rent). Never reuse a different bill just because it is recent.
 4. NEVER invent a final totalAmount number in the JSON. Use adjust.totalAmount:
    - "跟上月一样" / same amount → omit adjust (clone base as-is) or op "set" only if user states a full absolute total.
    - "涨100" / "increase by 100" / "+100 CAD" → {"op":"add","value":100}
    - "降50" / "decrease by 50" → {"op":"subtract","value":50}
-   - "改成1649" / "amount is 1649" (absolute) → {"op":"set","value":1649}
+   - "改成1649" / "涨成了327.72" / "amount is 1649" (absolute new total) → {"op":"set","value":327.72}
 5. set.date: YYYY-MM-DD when user specifies a date (e.g. 12月1号). If year omitted, use a sensible year relative to today (${today}). Else omit.
 6. topicLabel: short label how the user referred to it (e.g. "房租", "rent").
 7. reason: brief English note.
@@ -3255,4 +3255,102 @@ Output JSON keys: decision, baseReceiptId, candidateReceiptIds, set, adjust, top
 
   console.warn('[grounded-expense] All models failed:', lastError?.message);
   return { decision: 'new', reason: lastError?.message || 'Model failed' };
+}
+
+export type UnifiedBookkeepingMediaResult =
+  | { side: 'expense'; receipt: GeminiReceiptResult }
+  | { side: 'income'; invoice: GeminiVoucherResult }
+  | { side: 'unknown' };
+
+/** One-shot image/document recognition for the unified entry. JSON includes side. */
+export async function recognizeUnifiedBookkeepingMedia(
+  fileUrl: string,
+  mimeHint?: string,
+): Promise<UnifiedBookkeepingMediaResult> {
+  const currentGenAI = new GoogleGenerativeAI(getCurrentGeminiApiKey());
+  const downloaded = await downloadFileToBase64(fileUrl, mimeHint);
+  const inline = { data: downloaded.base64, mimeType: downloaded.mimeType };
+
+  let expenseCategories: string[] = [...DEFAULT_EXPENSE_CATEGORIES];
+  let incomeCategories: string[] = [...DEFAULT_INCOME_CATEGORIES];
+  try { expenseCategories = (await getCategories('expense')).map((c) => c.name); } catch { /* defaults */ }
+  try { incomeCategories = (await getCategories('income')).map((c) => c.name); } catch { /* defaults */ }
+
+  const prompt = `Recognize this bookkeeping image or document. Return ONLY JSON.
+First decide side:
+- expense: receipt, bill, purchase, money out
+- income: invoice, remittance, money in
+- unknown: cannot tell
+
+If side=expense, fill supplierName and expense fields.
+If side=income, fill customerName and income fields.
+Do not invent totals.
+
+JSON:
+{
+  "side":"expense"|"income"|"unknown",
+  "supplierName":"",
+  "customerName":"",
+  "date":"YYYY-MM-DD",
+  "totalAmount":0,
+  "currency":"CAD",
+  "tax":0,
+  "items":[{"name":"","categoryName":"","price":0}]
+}
+Expense categories: [${expenseCategories.join(', ')}]
+Income categories: [${incomeCategories.join(', ')}]`;
+
+  const modelsToTry = await resolveModelsToTryOrder({
+    promptTextLength: prompt.length,
+    inlineBase64Length: inline.data.length,
+    mimeType: inline.mimeType,
+  });
+  let lastError: Error | null = null;
+  for (const modelName of modelsToTry) {
+    try {
+      const model = currentGenAI.getGenerativeModel({ model: modelName });
+      const result = await model.generateContent([prompt, { inlineData: inline }]);
+      const textResponse = (await result.response).text();
+      const jsonMatch = textResponse.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) throw new Error('No JSON in unified media recognition');
+      const parsed = JSON.parse(jsonMatch[0]) as Record<string, unknown>;
+      const side = String(parsed.side || '').toLowerCase();
+      const items = Array.isArray(parsed.items) ? parsed.items as GeminiReceiptResult['items'] : [];
+      const date = String(parsed.date || getLocalDateString());
+      const totalAmount = Number(parsed.totalAmount) || 0;
+      if (side === 'expense') {
+        return {
+          side: 'expense',
+          receipt: {
+            supplierName: String(parsed.supplierName || items[0]?.name || 'Unknown'),
+            date,
+            totalAmount,
+            currency: String(parsed.currency || 'CAD'),
+            tax: Number(parsed.tax) || 0,
+            items: items.length ? items : [{ name: 'Expense', categoryName: expenseCategories[0] || 'Other', price: totalAmount }],
+            confidence: 0.8,
+          },
+        };
+      }
+      if (side === 'income') {
+        return {
+          side: 'income',
+          invoice: {
+            supplierName: String(parsed.customerName || parsed.supplierName || 'Customer'),
+            customerName: String(parsed.customerName || parsed.supplierName || 'Customer'),
+            date,
+            totalAmount,
+            currency: String(parsed.currency || 'CAD'),
+            tax: Number(parsed.tax) || 0,
+            items: items.length ? items : [{ name: 'Income', categoryName: incomeCategories[0] || 'Other', price: totalAmount }],
+            confidence: 0.8,
+          },
+        };
+      }
+      return { side: 'unknown' };
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error));
+    }
+  }
+  throw lastError || new Error('Unified media recognition failed');
 }

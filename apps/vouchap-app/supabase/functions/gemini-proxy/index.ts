@@ -186,11 +186,26 @@ function visionFallbackToGeminiEnabled(): boolean {
   return Deno.env.get('AI_VISION_FALLBACK_GEMINI') !== 'false';
 }
 
+type ThinkingConfig = {
+  includeThoughts?: boolean;
+  thinkingLevel?: string;
+  thinkingBudget?: number;
+};
+
+function extractGeminiAnswer(result: { response?: { candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>; text?: () => string } }): { text: string; thoughts?: string } {
+  const parts = result?.response?.candidates?.[0]?.content?.parts || [];
+  const thoughts = parts.filter((p) => p.thought && p.text).map((p) => String(p.text)).join('\n').trim();
+  const answer = parts.filter((p) => !p.thought && p.text).map((p) => String(p.text)).join('\n').trim();
+  const fallback = result?.response?.text?.() ? String(result.response.text()).trim() : '';
+  return { text: answer || fallback, thoughts: thoughts || undefined };
+}
+
 async function geminiGenerateContent(
   apiKey: string,
   clientModel: string,
   contents: GeminiContentPart[],
-): Promise<string> {
+  thinkingConfig?: ThinkingConfig,
+): Promise<{ text: string; thoughts?: string }> {
   const geminiModel = resolveModelForProvider('gemini', clientModel);
   const requested = clientModel.trim();
   if (requested && normalizeGeminiModelId(requested) !== normalizeGeminiModelId(geminiModel)) {
@@ -200,12 +215,19 @@ async function geminiGenerateContent(
     );
   }
   const genAI = new GoogleGenerativeAI(apiKey);
-  const result = await genAI.getGenerativeModel({ model: geminiModel }).generateContent(contents);
-  const text = result?.response?.text?.();
-  if (!text || !String(text).trim()) {
+  const model = genAI.getGenerativeModel({
+    model: geminiModel,
+    ...(thinkingConfig ? { generationConfig: { thinkingConfig } } : {}),
+  });
+  const result = await model.generateContent(contents);
+  const extracted = extractGeminiAnswer(result as never);
+  if (!extracted.text) {
     throw new Error('Gemini returned empty text');
   }
-  return String(text).trim();
+  if (extracted.thoughts) {
+    console.info('[gemini-proxy] thinking summary', extracted.thoughts.slice(0, 400));
+  }
+  return extracted;
 }
 
 async function deepseekGenerateContent(
@@ -318,10 +340,11 @@ Deno.serve(async (req) => {
               '[gemini-proxy] DeepSeek cannot accept images; Gemini vision fallback',
               JSON.stringify({ geminiModel, parts: contents.length, provider }),
             );
-            const text = await geminiGenerateContent(geminiKey, geminiModel, contents);
+            const generated = await geminiGenerateContent(geminiKey, geminiModel, contents);
             return jsonResponse(req, {
               success: true,
-              text,
+              text: generated.text,
+              thoughts: generated.thoughts,
               modelUsed: geminiModel,
               provider: 'gemini',
               visionFallback: true,
@@ -365,10 +388,14 @@ Deno.serve(async (req) => {
           provider,
         }),
       );
-      const text = await geminiGenerateContent(geminiKey, clientModel, contents);
+      const thinkingConfig = body?.thinkingConfig && typeof body.thinkingConfig === 'object'
+        ? (body.thinkingConfig as ThinkingConfig)
+        : undefined;
+      const generated = await geminiGenerateContent(geminiKey, clientModel, contents, thinkingConfig);
       return jsonResponse(req, {
         success: true,
-        text,
+        text: generated.text,
+        thoughts: generated.thoughts,
         modelUsed: geminiModelUsed,
         provider,
       });

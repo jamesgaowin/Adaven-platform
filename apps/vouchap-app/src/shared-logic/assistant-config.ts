@@ -24,6 +24,7 @@ const ASSISTANT_MAP: Record<VoucherLogType, AssistantInfo> = {
   outbound: { nickname: 'Orla', role: 'Outbound Assistant', avatar: AVATAR_OUTBOUND },
   'tax-filing': { nickname: 'Tina', role: 'Tax Assistant', avatar: AVATAR_TAX },
   client: { nickname: 'Cody', role: 'Client Assistant', avatar: AVATAR_CLIENT },
+  unified: { nickname: 'Vouchap', role: 'Bookkeeping Assistant', avatar: AVATAR_EXPENSES },
 };
 
 export function getAssistantInfo(type: VoucherLogType): AssistantInfo {

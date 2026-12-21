@@ -52,7 +52,7 @@ function getPlaceholder(type: ChatPanelType): string {
   return getInputPlaceholder(type);
 }
 
-export default function WebChatFab({ type = 'receipt', variant = 'chat', embedded }: WebChatFabProps) {
+export default function WebChatFab({ type = 'unified', variant = 'chat', embedded }: WebChatFabProps) {
   const chatPanel = useChatPanel();
   const open = chatPanel?.open ?? false;
   const openPanel = chatPanel?.openPanel;
@@ -75,8 +75,10 @@ export default function WebChatFab({ type = 'receipt', variant = 'chat', embedde
 
   const typeOptions = getChatToLogAllowedTypes(currentSpace);
   const currentType: ChatPanelType =
-    typeOptions.some((o) => o.value === contextType) ? contextType : (typeOptions[0]?.value ?? 'receipt');
-  const currentLabel = typeOptions.find((o) => o.value === currentType)?.label ?? 'Expenses';
+    contextType === 'unified'
+      ? 'unified'
+      : typeOptions.some((o) => o.value === contextType) ? contextType : (typeOptions[0]?.value ?? 'receipt');
+  const currentLabel = currentType === 'unified' ? 'Chat to log' : typeOptions.find((o) => o.value === currentType)?.label ?? 'Expenses';
 
   const pickImagesForSend = useCallback(async () => {
     try {

@@ -33,7 +33,7 @@ export default function WebChatPanel(props: { effectiveType?: ChatPanelType }) {
 
   const { type, setType, closePanel } = chatPanel;
   const typeOptions = getChatToLogAllowedTypes(currentSpace);
-  const displayType = props.effectiveType ?? type ?? 'receipt';
+  const displayType = props.effectiveType ?? type ?? 'unified';
   const assistant = getAssistantInfo(displayType);
 
   return (

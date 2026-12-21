@@ -4,9 +4,18 @@ import {
   recognizeReceiptFromText,
   recognizeReceiptFromAudio,
   recognizeReceiptFromDocument,
+  recognizeUnifiedBookkeepingMedia,
 } from './gemini';
-import { convertGeminiResultToReceiptResilient } from './receipt-helpers';
+import { convertGeminiResultToReceiptResilient, convertGeminiResultToInvoice } from './receipt-helpers';
 import { updateReceipt, getReceiptById, saveReceipt, deleteReceipt, insertPendingReceiptSeries } from './database';
+import { saveInvoice, getInvoiceById } from './invoices';
+import type { Invoice } from './types';
+import {
+  buildDraftFromPriorReceipt,
+  planExpenseBackfill,
+  type ExpenseGroundingPatch,
+  type ReuseIntent,
+} from './expense-history-reuse';
 import {
   recognizeRecurringLogFromAudio,
   recognizeRecurringLogFromText,
@@ -293,8 +302,8 @@ export async function processReceiptFromAudioInBackground(
 }
 
 export type ExpenseSeriesProcessResult =
-  | { kind: 'vouchers'; receipts: Receipt[] }
-  | Extract<RecurringLogRecognition, { kind: 'incomplete' | 'too_many' }>
+  | { kind: 'vouchers'; receipts: Receipt[]; reuseExplanation?: string }
+  | Extract<RecurringLogRecognition, { kind: 'incomplete' | 'too_many' | 'reuse_candidates' }>
   | { kind: 'failed'; notice: string };
 
 export type ExpenseSeriesProgressHooks = {
@@ -303,15 +312,14 @@ export type ExpenseSeriesProgressHooks = {
   onItemReady?: (index: number, receipt: Receipt, receipts: Receipt[]) => void;
 };
 
-async function persistPendingExpenseResults(
-  results: GeminiReceiptResult[],
+async function persistPendingExpenseTemplate(
+  template: Receipt,
+  dates: string[],
   inputType: InputType,
   hooks?: ExpenseSeriesProgressHooks,
 ): Promise<Receipt[]> {
   const createdIds: string[] = [];
   try {
-    const template = await convertGeminiResultToReceiptResilient(results[0]);
-    const dates = results.map((result) => result.date);
     const receipts = await insertPendingReceiptSeries(
       { ...template, status: 'pending', inputType },
       dates,
@@ -335,6 +343,15 @@ async function persistPendingExpenseResults(
   }
 }
 
+async function persistPendingExpenseResults(
+  results: GeminiReceiptResult[],
+  inputType: InputType,
+  hooks?: ExpenseSeriesProgressHooks,
+): Promise<Receipt[]> {
+  const template = await convertGeminiResultToReceiptResilient(results[0]);
+  return persistPendingExpenseTemplate(template, results.map((result) => result.date), inputType, hooks);
+}
+
 async function processExpenseSeriesRecognition(
   kind: 'text' | 'audio',
   payload: string,
@@ -355,16 +372,21 @@ async function processExpenseSeriesRecognition(
       ? await recognizeRecurringLogFromText(payload, 'receipt', priorDraft)
       : await recognizeRecurringLogFromAudio(payload, 'receipt', priorDraft, priorText);
 
-  if (recognized.kind === 'incomplete' || recognized.kind === 'too_many') {
+  if (recognized.kind === 'incomplete' || recognized.kind === 'too_many' || recognized.kind === 'reuse_candidates') {
     return recognized;
+  }
+  if (recognized.kind === 'reuse_unresolved') {
+    return { kind: 'failed', notice: recognized.explanation };
   }
 
   try {
     if (recognized.kind === 'series_expense') {
       hooks?.onSeriesCount?.(recognized.results.length, recognized.dates);
-      const receipts = await persistPendingExpenseResults(recognized.results, inputType, hooks);
+      const receipts = recognized.templateReceipt
+        ? await persistPendingExpenseTemplate(recognized.templateReceipt, recognized.dates, inputType, hooks)
+        : await persistPendingExpenseResults(recognized.results, inputType, hooks);
       await recordClientRecognitionSuccessIfEnforced(quotaSpaceId);
-      return { kind: 'vouchers', receipts };
+      return { kind: 'vouchers', receipts, reuseExplanation: recognized.reuseExplanation };
     }
     if (recognized.kind === 'single_expense') {
       const receiptId = await createProcessingReceipt({ inputType });
@@ -385,6 +407,87 @@ async function processExpenseSeriesRecognition(
     const notice = error instanceof Error ? error.message : 'Recognition failed. Please try again later.';
     return { kind: 'failed', notice };
   }
+}
+
+/** After the user picks a historical base, clone the full prior receipt onto each series date. */
+export async function persistExpenseSeriesFromPrior(
+  sourceReceiptId: string,
+  dates: string[],
+  intent?: ReuseIntent,
+  patch?: ExpenseGroundingPatch,
+  hooks?: ExpenseSeriesProgressHooks,
+): Promise<Receipt[]> {
+  const prior = await getReceiptById(sourceReceiptId);
+  if (!prior) throw new Error('Failed to reuse that expense.');
+  const seriesPatch = patch ? { ...patch, set: { ...(patch.set || {}), date: undefined } } : undefined;
+  const template = {
+    ...buildDraftFromPriorReceipt(prior, {
+      reuseFields: intent?.reuseFields,
+      date: dates[0],
+      patch: seriesPatch,
+    }),
+    processedBy: 'history-reuse',
+  } as Receipt;
+  hooks?.onSeriesCount?.(dates.length, dates);
+  return persistPendingExpenseTemplate(template, dates, 'text', hooks);
+}
+
+export async function processExpenseBackfillFromPlan(opts: {
+  topic: string;
+  startDate: string;
+  endDate: string;
+  amount?: number | null;
+  hooks?: ExpenseSeriesProgressHooks;
+}): Promise<ExpenseSeriesProcessResult> {
+  const planned = await planExpenseBackfill({
+    topic: opts.topic,
+    startDate: opts.startDate,
+    endDate: opts.endDate,
+  });
+  if (planned.kind === 'unresolved') return { kind: 'failed', notice: planned.explanation };
+  if (planned.kind === 'none_missing') {
+    return { kind: 'failed', notice: 'Those months are already logged. Nothing to backfill.' };
+  }
+  const patch =
+    opts.amount && opts.amount > 0
+      ? { adjust: { totalAmount: { op: 'set' as const, value: opts.amount } } }
+      : undefined;
+  const receipts = await persistExpenseSeriesFromPrior(planned.template.id!, planned.missingDates, undefined, patch, opts.hooks);
+  return {
+    kind: 'vouchers',
+    receipts,
+    reuseExplanation: `Backfilled ${receipts.length} missing month(s) from ${planned.template.supplierName}${opts.amount ? ` at ${opts.amount}` : ''}.`,
+  };
+}
+
+export async function processUnifiedMediaRecognition(opts: {
+  fileUrl: string;
+  mimeHint?: string;
+  inputType: InputType;
+}): Promise<
+  | { side: 'unknown' }
+  | { side: 'expense'; receipt: Receipt }
+  | { side: 'income'; invoice: Invoice }
+> {
+  const recognized = await recognizeUnifiedBookkeepingMedia(opts.fileUrl, opts.mimeHint);
+  if (recognized.side === 'unknown') return { side: 'unknown' };
+  if (recognized.side === 'expense') {
+    const receiptId = await createProcessingReceipt({ imageUrl: opts.fileUrl, inputType: opts.inputType });
+    let receipt = await convertGeminiResultToReceiptResilient(recognized.receipt);
+    await updateReceipt(receiptId, { ...receipt, imageUrl: opts.fileUrl, status: 'pending' }, true);
+    const saved = await getReceiptById(receiptId);
+    return { side: 'expense', receipt: saved || { ...receipt, id: receiptId } };
+  }
+  const invoiceId = await createProcessingInvoicePlaceholder(opts.fileUrl, opts.inputType);
+  const invoice = await convertGeminiResultToInvoice(recognized.invoice);
+  await saveInvoice({ ...invoice, id: invoiceId, imageUrl: opts.fileUrl, status: 'pending' } as Invoice, true);
+  const saved = await getInvoiceById(invoiceId);
+  return { side: 'income', invoice: saved || ({ ...invoice, id: invoiceId } as Invoice) };
+}
+
+async function createProcessingInvoicePlaceholder(imageUrl: string, inputType: InputType): Promise<string> {
+  const { createProcessingInvoice } = await import('./invoice-processor');
+  return createProcessingInvoice({ imageUrl, inputType });
 }
 
 /** Text series / clarification path. Does not create a placeholder until the series is complete or falls back to single. */
