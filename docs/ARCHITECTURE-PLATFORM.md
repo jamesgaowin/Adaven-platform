@@ -89,6 +89,7 @@ Vouchap client bookkeeping
   apps/vouchap-app
   Supabase giuacjbfsyrristkigmz
   Expo f98c5cea-…   Cloudflare Pages vouchap
+  PRD / prompts: docs/vouchap/PRD-Vouchap-Platform-And-Marketing-Site.md , docs/vouchap/PRD-SOURCE-LOG.md
 
 Portalflow firm CRM
   apps/portalflow-app

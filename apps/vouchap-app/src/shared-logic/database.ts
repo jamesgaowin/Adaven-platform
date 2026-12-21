@@ -1,6 +1,6 @@
 import { supabase } from './supabase';
 import { fetchAllPages } from './supabase-paging';
-import { Receipt, ReceiptItem, ReceiptLineItemListRow, ReceiptStatus } from '@/types';
+import { InputType, Receipt, ReceiptItem, ReceiptLineItemListRow, ReceiptStatus } from '@/types';
 import { coerceReceiptTaxBreakdownEntries } from './receipt-tax-breakdown';
 import { resolveTaxBreakdownTaxKindIds, shapeTaxBreakdownForDb } from './receipt-tax-kind-resolve';
 import { getCurrentUser } from './auth';
@@ -1629,4 +1629,102 @@ export async function deleteReceipt(receiptId: string): Promise<void> {
     console.error('Error deleting receipt:', error);
     throw error;
   }
+}
+
+/** Insert a recurring series in two queries: all receipt rows, then all items. Template is converted once. */
+export async function insertPendingReceiptSeries(
+  template: Receipt,
+  dates: string[],
+  inputType: InputType,
+): Promise<Receipt[]> {
+  const user = await getCurrentUser(true);
+  if (!user) throw new Error('Not logged in: Please sign in before saving receipt');
+  const spaceId = user.currentSpaceId || user.spaceId;
+  if (!spaceId) throw new Error('User not associated with space account, please sign in again');
+  if (dates.length === 0) return [];
+
+  const entityId = template.entityId ?? template.entity?.id ?? null;
+  const accountId = template.accountId ?? template.account?.id ?? null;
+  const taxBreakdown = template.taxBreakdown?.length
+    ? shapeTaxBreakdownForDb(
+        coerceReceiptTaxBreakdownEntries(template.taxBreakdown, null) ?? template.taxBreakdown,
+      )
+    : null;
+
+  const rows = dates.map((date) => ({
+    space_id: spaceId,
+    entity_id: entityId,
+    total_amount: template.totalAmount,
+    currency: template.currency,
+    tax: template.tax,
+    tax_breakdown: taxBreakdown,
+    date,
+    account_id: accountId,
+    status: 'pending',
+    image_url: template.imageUrl ?? null,
+    input_type: inputType,
+    confidence: template.confidence ?? null,
+    created_by: user.id,
+  }));
+
+  const { data: inserted, error } = await supabase.from('receipts').insert(rows).select('id, date');
+  if (error) throw error;
+  const insertedRows = inserted ?? [];
+  if (insertedRows.length !== dates.length) {
+    throw new Error('Failed to save the full recurring expense series');
+  }
+
+  const items = template.items ?? [];
+  if (items.length > 0) {
+    const itemRows = insertedRows.flatMap((row) =>
+      items.map((item) => {
+        const categoryId = item.categoryId || item.category?.id;
+        if (!categoryId) throw new Error(`Item "${item.name}" is missing category ID`);
+        return {
+          receipt_id: row.id,
+          name: normalizeReceiptItemNameForSave(item.name),
+          item_alias: item.itemAlias?.trim() || null,
+          category_id: categoryId,
+          attribution_id: item.attributionId ?? null,
+          price: item.price,
+          is_asset: item.isAsset !== undefined ? item.isAsset : false,
+          confidence: item.confidence,
+        };
+      }),
+    );
+    const { error: itemsError } = await supabase.from('receipt_items').insert(itemRows);
+    if (itemsError) throw itemsError;
+  }
+
+  const unused = [...insertedRows];
+  return dates.map((date) => {
+    const idx = unused.findIndex((row) => String(row.date).slice(0, 10) === date);
+    const row = idx >= 0 ? unused.splice(idx, 1)[0] : unused.shift();
+    if (!row?.id) throw new Error('Failed to match saved recurring expense dates');
+    return {
+      ...template,
+      id: String(row.id),
+      spaceId,
+      date,
+      status: 'pending' as const,
+      inputType,
+      entityId,
+      accountId: accountId ?? undefined,
+      items: items.map((item) => ({ ...item })),
+    };
+  });
+}
+
+/** Status-only confirm for a batch. Retries so a UI interrupt cannot leave the write half-done. */
+export async function confirmReceiptsByIds(ids: string[]): Promise<void> {
+  const unique = Array.from(new Set(ids.filter(Boolean)));
+  if (unique.length === 0) return;
+  let lastError: Error | null = null;
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    const { error } = await supabase.from('receipts').update({ status: 'confirmed' }).in('id', unique);
+    if (!error) return;
+    lastError = new Error(error.message);
+    await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
+  }
+  throw lastError || new Error('Failed to confirm receipts');
 }

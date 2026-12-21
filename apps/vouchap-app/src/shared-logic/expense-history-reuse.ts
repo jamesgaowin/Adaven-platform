@@ -540,6 +540,14 @@ export async function createReceiptFromPrior(
 export function shouldTryHistoryGrounding(text: string): boolean {
   const t = (text || '').trim();
   if (!t) return false;
+  // Bounded or incomplete recurring series must not collapse into one cloned expense.
+  if (
+    /每周|每星期|双周|每两周|每月|每个月|按月|每季|每个季度|共\s*\d+\s*笔|一共\s*\d+|连续\s*\d+\s*(?:个)?月|weekly|bi-?weekly|every\s+month|monthly|quarterly|every\s+quarter|\d+\s+payments/i.test(
+      t,
+    )
+  ) {
+    return false;
+  }
   if (detectReuseIntent(t).isReuse) return true;
   const topic =
     /房租|租金|rent|网费|宽带|internet|水电|水费|电费|物业|保险|insurance|话费|手机费|condo|strata|hoa|utilities/i.test(

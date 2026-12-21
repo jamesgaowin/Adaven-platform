@@ -651,3 +651,90 @@ export async function updateInvoiceItem(
     .eq('invoice_id', invoiceId);
   if (error) throw error;
 }
+
+/** Insert a recurring income series in two queries: all invoice rows, then all items. */
+export async function insertPendingInvoiceSeries(
+  template: Invoice,
+  dates: string[],
+  inputType: Invoice['inputType'],
+): Promise<Invoice[]> {
+  const user = await getCurrentUser();
+  if (!user) throw new Error('Not logged in');
+  const spaceId = user.currentSpaceId || user.spaceId;
+  if (!spaceId) throw new Error('No space selected');
+  if (dates.length === 0) return [];
+
+  const entityId = template.entityId ?? template.entity?.id ?? null;
+  const rows = dates.map((date) => ({
+    space_id: spaceId,
+    customer_name: template.customerName,
+    entity_id: entityId,
+    total_amount: template.totalAmount,
+    currency: template.currency ?? null,
+    tax: template.tax ?? null,
+    date,
+    account_id: template.accountId ?? null,
+    status: 'pending',
+    image_url: template.imageUrl ?? null,
+    input_type: inputType ?? 'text',
+    confidence: template.confidence ?? null,
+    recognition_fail_count: 0,
+    created_by: user.id,
+  }));
+
+  const { data: inserted, error } = await supabase.from('invoices').insert(rows).select('id, date');
+  if (error) throw error;
+  const insertedRows = inserted ?? [];
+  if (insertedRows.length !== dates.length) {
+    throw new Error('Failed to save the full recurring income series');
+  }
+
+  const items = template.items ?? [];
+  if (items.length > 0) {
+    const itemRows = insertedRows.flatMap((row) =>
+      items.map((item) => ({
+        invoice_id: row.id,
+        name: item.name,
+        item_alias: item.itemAlias?.trim() || null,
+        category_id: item.categoryId ?? null,
+        attribution_id: item.attributionId ?? null,
+        price: item.price,
+        is_asset: item.isAsset ?? false,
+        confidence: item.confidence ?? null,
+      })),
+    );
+    const { error: itemsError } = await supabase.from('invoice_items').insert(itemRows);
+    if (itemsError) throw itemsError;
+  }
+
+  const unused = [...insertedRows];
+  return dates.map((date) => {
+    const idx = unused.findIndex((row) => String(row.date).slice(0, 10) === date);
+    const match = idx >= 0 ? unused.splice(idx, 1)[0] : unused.shift();
+    if (!match?.id) throw new Error('Failed to match saved recurring income dates');
+    return {
+      ...template,
+      id: String(match.id),
+      spaceId,
+      date,
+      status: 'pending' as const,
+      inputType,
+      entityId,
+      items: items.map((item) => ({ ...item })),
+    };
+  });
+}
+
+/** Status-only confirm for a batch. Retries so a UI interrupt cannot leave the write half-done. */
+export async function confirmInvoicesByIds(ids: string[]): Promise<void> {
+  const unique = Array.from(new Set(ids.filter(Boolean)));
+  if (unique.length === 0) return;
+  let lastError: Error | null = null;
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    const { error } = await supabase.from('invoices').update({ status: 'confirmed' }).in('id', unique);
+    if (!error) return;
+    lastError = new Error(error.message);
+    await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
+  }
+  throw lastError || new Error('Failed to confirm invoices');
+}

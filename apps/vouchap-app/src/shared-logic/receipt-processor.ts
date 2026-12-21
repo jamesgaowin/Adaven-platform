@@ -6,7 +6,13 @@ import {
   recognizeReceiptFromDocument,
 } from './gemini';
 import { convertGeminiResultToReceiptResilient } from './receipt-helpers';
-import { updateReceipt, getReceiptById, saveReceipt } from './database';
+import { updateReceipt, getReceiptById, saveReceipt, deleteReceipt, insertPendingReceiptSeries } from './database';
+import {
+  recognizeRecurringLogFromAudio,
+  recognizeRecurringLogFromText,
+  type RecurringLogRecognition,
+} from './recurring-voucher-recognize';
+import type { RecurringSeriesDraft } from './recurring-voucher-series';
 import { uploadReceiptImage, supabase } from './supabase';
 import { checkDuplicateReceipt } from './receipt-duplicate-checker';
 import { getUserFacingMessage, runWithRecognitionRetry } from './recognition-retry';
@@ -21,7 +27,7 @@ import {
   resetReceiptRecognitionFailCount,
 } from './recognition-fail-count';
 import { getLocalDateString } from './date-utils';
-import type { InputType, Receipt } from './types';
+import type { GeminiReceiptResult, InputType, Receipt } from './types';
 
 // 从公共 URL 提取 bucket 与对象路径。URL 格式: .../storage/v1/object/public/{bucket_id}/{path}
 function extractBucketAndPathFromUrl(url: string): { bucket: string; filePath: string } | null {
@@ -284,4 +290,117 @@ export async function processReceiptFromAudioInBackground(
   receiptId: string
 ): Promise<Receipt | null> {
   return processReceiptRecognition(receiptId, { kind: 'audio', audioUri });
+}
+
+export type ExpenseSeriesProcessResult =
+  | { kind: 'vouchers'; receipts: Receipt[] }
+  | Extract<RecurringLogRecognition, { kind: 'incomplete' | 'too_many' }>
+  | { kind: 'failed'; notice: string };
+
+export type ExpenseSeriesProgressHooks = {
+  onSeriesCount?: (count: number, dates: string[]) => void;
+  onPlaceholders?: (receipts: Receipt[]) => void;
+  onItemReady?: (index: number, receipt: Receipt, receipts: Receipt[]) => void;
+};
+
+async function persistPendingExpenseResults(
+  results: GeminiReceiptResult[],
+  inputType: InputType,
+  hooks?: ExpenseSeriesProgressHooks,
+): Promise<Receipt[]> {
+  const createdIds: string[] = [];
+  try {
+    const template = await convertGeminiResultToReceiptResilient(results[0]);
+    const dates = results.map((result) => result.date);
+    const receipts = await insertPendingReceiptSeries(
+      { ...template, status: 'pending', inputType },
+      dates,
+      inputType,
+    );
+    createdIds.push(...receipts.map((row) => row.id!).filter(Boolean));
+    hooks?.onPlaceholders?.(receipts);
+    receipts.forEach((receipt, index) => {
+      hooks?.onItemReady?.(index, receipt, receipts);
+    });
+    return receipts;
+  } catch (error) {
+    for (const id of createdIds) {
+      try {
+        await deleteReceipt(id);
+      } catch (cleanupError) {
+        console.warn('[receipt-processor] failed to roll back series receipt', id, cleanupError);
+      }
+    }
+    throw error;
+  }
+}
+
+async function processExpenseSeriesRecognition(
+  kind: 'text' | 'audio',
+  payload: string,
+  inputType: InputType,
+  priorDraft?: RecurringSeriesDraft | null,
+  priorText?: string | null,
+  hooks?: ExpenseSeriesProgressHooks,
+): Promise<ExpenseSeriesProcessResult> {
+  const userForQuota = await getCurrentUser(true);
+  const quotaSpaceId = userForQuota?.currentSpaceId || userForQuota?.spaceId || '';
+  const gate = await assertClientRecognitionAllowed(quotaSpaceId);
+  if (!gate.allowed) {
+    return { kind: 'failed', notice: formatRecognitionQuotaBlockedNotice(gate.message) };
+  }
+
+  const recognized =
+    kind === 'text'
+      ? await recognizeRecurringLogFromText(payload, 'receipt', priorDraft)
+      : await recognizeRecurringLogFromAudio(payload, 'receipt', priorDraft, priorText);
+
+  if (recognized.kind === 'incomplete' || recognized.kind === 'too_many') {
+    return recognized;
+  }
+
+  try {
+    if (recognized.kind === 'series_expense') {
+      hooks?.onSeriesCount?.(recognized.results.length, recognized.dates);
+      const receipts = await persistPendingExpenseResults(recognized.results, inputType, hooks);
+      await recordClientRecognitionSuccessIfEnforced(quotaSpaceId);
+      return { kind: 'vouchers', receipts };
+    }
+    if (recognized.kind === 'single_expense') {
+      const receiptId = await createProcessingReceipt({ inputType });
+      let receipt = await convertGeminiResultToReceiptResilient(recognized.result);
+      receipt = { ...receipt, spaceId: quotaSpaceId || receipt.spaceId };
+      await updateReceipt(
+        receiptId,
+        { ...receipt, confidence: receipt.confidence, recognitionNotice: null },
+        true,
+      );
+      await recordClientRecognitionSuccessIfEnforced(quotaSpaceId);
+      await finalizeDuplicateCheck(receiptId);
+      const updated = await getReceiptById(receiptId);
+      return { kind: 'vouchers', receipts: updated ? [updated] : [] };
+    }
+    return { kind: 'failed', notice: 'Recognition failed. Please try again later.' };
+  } catch (error) {
+    const notice = error instanceof Error ? error.message : 'Recognition failed. Please try again later.';
+    return { kind: 'failed', notice };
+  }
+}
+
+/** Text series / clarification path. Does not create a placeholder until the series is complete or falls back to single. */
+export async function processExpenseSeriesFromText(
+  text: string,
+  priorDraft?: RecurringSeriesDraft | null,
+  hooks?: ExpenseSeriesProgressHooks,
+): Promise<ExpenseSeriesProcessResult> {
+  return processExpenseSeriesRecognition('text', text, 'text', priorDraft, undefined, hooks);
+}
+
+export async function processExpenseSeriesFromAudio(
+  audioUri: string,
+  priorDraft?: RecurringSeriesDraft | null,
+  priorText?: string | null,
+  hooks?: ExpenseSeriesProgressHooks,
+): Promise<ExpenseSeriesProcessResult> {
+  return processExpenseSeriesRecognition('audio', audioUri, 'audio', priorDraft, priorText, hooks);
 }

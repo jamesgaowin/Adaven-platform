@@ -6,7 +6,13 @@ import {
   recognizeVoucherFromAudio,
 } from './gemini';
 import { convertGeminiResultToInvoice } from './receipt-helpers';
-import { saveInvoice, getInvoiceById } from './invoices';
+import { saveInvoice, getInvoiceById, deleteInvoice, insertPendingInvoiceSeries } from './invoices';
+import {
+  recognizeRecurringLogFromAudio,
+  recognizeRecurringLogFromText,
+  type RecurringLogRecognition,
+} from './recurring-voucher-recognize';
+import type { RecurringSeriesDraft } from './recurring-voucher-series';
 import { getUserFacingMessage, runWithRecognitionRetry } from './recognition-retry';
 import { getCurrentUser } from './auth';
 import {
@@ -19,7 +25,7 @@ import {
   resetInvoiceRecognitionFailCount,
 } from './recognition-fail-count';
 import { getLocalDateString } from './date-utils';
-import type { InputType, Invoice } from './types';
+import type { GeminiVoucherResult, InputType, Invoice } from './types';
 
 /** 立即创建 processing 占位发票 */
 export async function createProcessingInvoice(opts: {
@@ -166,4 +172,117 @@ export async function processInvoiceFromAudioInBackground(
   invoiceId: string
 ): Promise<Invoice | null> {
   return processInvoiceRecognition(invoiceId, { kind: 'audio', audioUri });
+}
+
+export type IncomeSeriesProcessResult =
+  | { kind: 'vouchers'; invoices: Invoice[] }
+  | Extract<RecurringLogRecognition, { kind: 'incomplete' | 'too_many' }>
+  | { kind: 'failed'; notice: string };
+
+export type IncomeSeriesProgressHooks = {
+  onSeriesCount?: (count: number, dates: string[]) => void;
+  onPlaceholders?: (invoices: Invoice[]) => void;
+  onItemReady?: (index: number, invoice: Invoice, invoices: Invoice[]) => void;
+};
+
+async function persistPendingIncomeResults(
+  results: GeminiVoucherResult[],
+  inputType: InputType,
+  hooks?: IncomeSeriesProgressHooks,
+): Promise<Invoice[]> {
+  const createdIds: string[] = [];
+  try {
+    const template = await convertGeminiResultToInvoice(results[0]);
+    const dates = results.map((result) => result.date);
+    const invoices = await insertPendingInvoiceSeries(
+      { ...template, status: 'pending', inputType },
+      dates,
+      inputType,
+    );
+    createdIds.push(...invoices.map((row) => row.id!).filter(Boolean));
+    hooks?.onPlaceholders?.(invoices);
+    invoices.forEach((invoice, index) => {
+      hooks?.onItemReady?.(index, invoice, invoices);
+    });
+    return invoices;
+  } catch (error) {
+    for (const id of createdIds) {
+      try {
+        await deleteInvoice(id);
+      } catch (cleanupError) {
+        console.warn('[invoice-processor] failed to roll back series invoice', id, cleanupError);
+      }
+    }
+    throw error;
+  }
+}
+
+async function processIncomeSeriesRecognition(
+  kind: 'text' | 'audio',
+  payload: string,
+  inputType: InputType,
+  priorDraft?: RecurringSeriesDraft | null,
+  priorText?: string | null,
+  hooks?: IncomeSeriesProgressHooks,
+): Promise<IncomeSeriesProcessResult> {
+  const user = await getCurrentUser(true);
+  const quotaSpaceId = user?.currentSpaceId || user?.spaceId || '';
+  const gate = await assertClientRecognitionAllowed(quotaSpaceId);
+  if (!gate.allowed) {
+    return { kind: 'failed', notice: formatRecognitionQuotaBlockedNotice(gate.message) };
+  }
+
+  const recognized =
+    kind === 'text'
+      ? await recognizeRecurringLogFromText(payload, 'invoice', priorDraft)
+      : await recognizeRecurringLogFromAudio(payload, 'invoice', priorDraft, priorText);
+
+  if (recognized.kind === 'incomplete' || recognized.kind === 'too_many') {
+    return recognized;
+  }
+
+  try {
+    if (recognized.kind === 'series_income') {
+      hooks?.onSeriesCount?.(recognized.results.length, recognized.dates);
+      const invoices = await persistPendingIncomeResults(recognized.results, inputType, hooks);
+      await recordClientRecognitionSuccessIfEnforced(quotaSpaceId);
+      return { kind: 'vouchers', invoices };
+    }
+    if (recognized.kind === 'single_income') {
+      const invoiceId = await createProcessingInvoice({ inputType });
+      const invoice = await convertGeminiResultToInvoice(recognized.result);
+      await saveInvoice(
+        {
+          ...invoice,
+          id: invoiceId,
+          confidence: recognized.result.confidence,
+        } as Invoice,
+        true,
+      );
+      await recordClientRecognitionSuccessIfEnforced(quotaSpaceId);
+      const saved = await getInvoiceById(invoiceId);
+      return { kind: 'vouchers', invoices: saved ? [saved] : [] };
+    }
+    return { kind: 'failed', notice: 'Recognition failed. Please try again later.' };
+  } catch (error) {
+    const notice = error instanceof Error ? error.message : 'Recognition failed. Please try again later.';
+    return { kind: 'failed', notice };
+  }
+}
+
+export async function processIncomeSeriesFromText(
+  text: string,
+  priorDraft?: RecurringSeriesDraft | null,
+  hooks?: IncomeSeriesProgressHooks,
+): Promise<IncomeSeriesProcessResult> {
+  return processIncomeSeriesRecognition('text', text, 'text', priorDraft, undefined, hooks);
+}
+
+export async function processIncomeSeriesFromAudio(
+  audioUri: string,
+  priorDraft?: RecurringSeriesDraft | null,
+  priorText?: string | null,
+  hooks?: IncomeSeriesProgressHooks,
+): Promise<IncomeSeriesProcessResult> {
+  return processIncomeSeriesRecognition('audio', audioUri, 'audio', priorDraft, priorText, hooks);
 }
