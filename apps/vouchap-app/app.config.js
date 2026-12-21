@@ -33,7 +33,7 @@ export default {
     name: "Vouchap",
     slug: "vouchap",
     jsEngine: "jsc",
-    version: "2.7.5",
+    version: "2.7.6",
     owner: "aimlink",
     orientation: "default",
     icon: "./assets/vouchap-icon.png",
@@ -47,12 +47,12 @@ export default {
     ios: {
       supportsTablet: true,
       bundleIdentifier: "com.vouchap.app",
-      buildNumber: "62",
+      buildNumber: "63",
       associatedDomains: ["applinks:vouchap.com"]
     },
     android: {
       package: "com.vouchap.app",
-      versionCode: 81,
+      versionCode: 82,
       permissions: [
         "CAMERA",
         "READ_EXTERNAL_STORAGE",

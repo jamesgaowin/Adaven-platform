@@ -1,7 +1,7 @@
 {
   "configVersion": 0,
   "apple": {
-    "version": "2.7.5",
+    "version": "2.7.6",
     "copyright": "© 2026 Adaven consulting inc.",
     "release": {
       "automaticRelease": true

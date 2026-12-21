@@ -12651,3 +12651,22 @@
 **关联**  
 - `docs/vouchap/`  
 - `apps/vouchap-app/docs/`
+
+---
+
+### 2026-12-20（Vouchap：发布版本号 2.7.6）
+
+**User（提示词/原意）**  
+- app 更新版本号，推送 expo 构建。web 端提交发布。
+
+**Assistant（实现前说明）**  
+- 当前版本 2.7.5，iOS Build 62，Android versionCode 81。升到 2.7.6 / iOS 63 / Android 82，然后提交推送、EAS production 构建、Vouchap Web Direct Upload。
+
+**Assistant（实现后说明 / 本轮结论）**  
+- 版本文件已改。提交、EAS 与 Web 发布结果见本轮后续记录。
+
+**关联**  
+- `apps/vouchap-app/package.json`  
+- `apps/vouchap-app/app.config.js`  
+- `apps/vouchap-app/ios/Vouchap/Info.plist`  
+- `apps/vouchap-app/android/app/build.gradle`
