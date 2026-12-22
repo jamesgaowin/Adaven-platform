@@ -412,6 +412,19 @@ type PendingSeriesClarification = {
   logType: 'text' | 'audio';
 };
 
+function seriesClarificationFromNewestLog(log: { responseData?: Record<string, unknown> | null } | undefined): PendingSeriesClarification | null {
+  const data = log?.responseData;
+  const pending = data?.seriesClarificationPending;
+  if (!pending || typeof pending !== 'object') return null;
+  if (data.receiptPreview || data.invoicePreview || data.receiptPreviews || data.invoicePreviews) return null;
+  return pending as PendingSeriesClarification;
+}
+
+function pendingSeriesApplies(pending: PendingSeriesClarification | null, voucherType: string): pending is PendingSeriesClarification {
+  if (!pending) return false;
+  return voucherType === 'unified' || voucherType === pending.voucherType;
+}
+
 function sortByDateAsc<T extends { date?: string }>(rows: T[]): T[] {
   return [...rows].sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
 }
@@ -891,7 +904,13 @@ function ChatToLogScreen(props: { voucherType?: VoucherLogType }) {
   const [confirmedClientPreviews, setConfirmedClientPreviews] = useState<Set<string>>(new Set());
   const pendingSeriesClarificationRef = useRef<PendingSeriesClarification | null>(null);
   const pendingUnifiedUtteranceRef = useRef<string | null>(null);
-  const pendingPaymentPatchRef = useRef<{ utterance: string; topic: string } | null>(null);
+  const pendingPaymentPatchRef = useRef<{
+    utterance: string;
+    topic: string;
+    startDate?: string;
+    endDate?: string;
+    receiptIds: string[];
+  } | null>(null);
   const [recognitionAddClientModal, setRecognitionAddClientModal] = useState<{
     messageId: string;
     firmSpaceId: string;
@@ -935,10 +954,6 @@ function ChatToLogScreen(props: { voucherType?: VoucherLogType }) {
   const recordingDurationRef = useRef(0);
   const isLongPressMode = useRef(false); // 是否是长按模式（按住录音）
   const pressStartTime = useRef(0); // 按下的时间戳
-  
-  const [showTypeDropdown, setShowTypeDropdown] = useState(false);
-  /** Drawer 模式：头部助理区域切换类型时展开的下拉 */
-  const [showDrawerTypePicker, setShowDrawerTypePicker] = useState(false);
   
   // 组件挂载状态，后台重试完成后仅在校验通过后更新 UI
   const mountedRef = useRef(true);
@@ -1118,17 +1133,6 @@ function ChatToLogScreen(props: { voucherType?: VoucherLogType }) {
     })();
     return () => { cancelled = true; };
   }, [isAttachmentsType, effectiveProjectId]);
-
-  // 提交类别选单打开时：点击选单外区域收起（仅 Web）
-  useEffect(() => {
-    if (Platform.OS !== 'web' || !showTypeDropdown) return;
-    const handler = (e: PointerEvent) => {
-      const el = document.getElementById('chat-to-log-type-dropdown');
-      if (el && !el.contains(e.target as Node)) setShowTypeDropdown(false);
-    };
-    document.addEventListener('pointerdown', handler);
-    return () => document.removeEventListener('pointerdown', handler);
-  }, [showTypeDropdown]);
 
   useFocusEffect(
     useCallback(() => {
@@ -1392,12 +1396,7 @@ function ChatToLogScreen(props: { voucherType?: VoucherLogType }) {
 
           // 存为 [最新…最早]，配合 inverted FlatList：最新在底部，往上滑加载更早；欢迎条固定放最后一项，滚动到最顶部可见
           setMessages([...enriched.reverse(), getWelcomeMessage(voucherType)]);
-          const latestClarify = [...sorted].reverse().find((log) => log.responseData?.seriesClarificationPending);
-          if (latestClarify?.responseData?.seriesClarificationPending) {
-            pendingSeriesClarificationRef.current = latestClarify.responseData.seriesClarificationPending as PendingSeriesClarification;
-          } else {
-            pendingSeriesClarificationRef.current = null;
-          }
+          pendingSeriesClarificationRef.current = seriesClarificationFromNewestLog(sorted[sorted.length - 1]);
           const oldest = sorted[sorted.length - 1];
           setOldestLoadedAt(oldest.createdAt);
           setHasMoreHistory(sorted.length >= 5);
@@ -2998,14 +2997,132 @@ function ChatToLogScreen(props: { voucherType?: VoucherLogType }) {
       ]);
       try {
         if (voucherType === 'unified' || voucherType === 'receipt' || voucherType === 'invoice') {
+          const pendingSeries = pendingSeriesClarificationRef.current;
+          if (pendingSeriesApplies(pendingSeries, voucherType)) {
+            routedType = pendingSeries.voucherType;
+            routedText = text;
+            if (isJustOneReply(text)) {
+              pendingSeriesClarificationRef.current = null;
+              if (routedType === 'receipt') {
+                const receiptId = await createProcessingReceipt({ inputType: 'text' });
+                await processReceiptFromTextInBackground(pendingSeries.originalText, receiptId);
+                const receipt = await getReceiptById(receiptId);
+                await saveChatLog({
+                  receiptId,
+                  voucherType: voucherType === 'unified' ? 'unified' : 'receipt',
+                  type: 'text',
+                  modelName: 'gemini',
+                  prompt: text,
+                  response: '',
+                  requestData: { rawText: text, justOneFrom: pendingSeries.originalText },
+                  responseData: { receiptPreview: receipt },
+                  success: Boolean(receipt),
+                });
+                if (mountedRef.current) {
+                  setMessages((prev) =>
+                    prev.map((m) =>
+                      m.id === loadingCardId
+                        ? receipt
+                          ? { id: `text-preview-${receiptId}`, text: '', isUser: false, timestamp: new Date(), receiptPreview: receipt }
+                          : { id: m.id, text: '❌ Recognition failed.', isUser: false, timestamp: new Date() }
+                        : m,
+                    ),
+                  );
+                }
+              } else {
+                const invoiceId = await createProcessingInvoice({ inputType: 'text' });
+                const updated = await processInvoiceFromTextInBackground(pendingSeries.originalText, invoiceId);
+                const invoice = updated ?? (await getInvoiceById(invoiceId));
+                await saveChatLog({
+                  invoiceId,
+                  voucherType: voucherType === 'unified' ? 'unified' : 'invoice',
+                  type: 'text',
+                  modelName: 'gemini',
+                  prompt: text,
+                  response: '',
+                  requestData: { rawText: text, justOneFrom: pendingSeries.originalText },
+                  responseData: { invoicePreview: invoice },
+                  success: Boolean(invoice),
+                });
+                if (mountedRef.current) {
+                  setMessages((prev) =>
+                    prev.map((m) =>
+                      m.id === loadingCardId
+                        ? invoice
+                          ? { id: `text-preview-${invoiceId}`, text: '', isUser: false, timestamp: new Date(), invoicePreview: invoice, voucherType: voucherType === 'unified' ? 'unified' : 'invoice' }
+                          : { id: m.id, text: '❌ Recognition failed.', isUser: false, timestamp: new Date() }
+                        : m,
+                    ),
+                  );
+                }
+              }
+              setIsProcessing(false);
+              return;
+            }
+            const combinedText = combineOriginalAndReply(pendingSeries.combinedText, text);
+            const seriesGroupId = `series-${Date.now()}`;
+            setIsProcessing(false);
+            void (async () => {
+              try {
+                const hooks = {
+                  onSeriesCount: (_count: number, dates: string[]) => {
+                    if (!mountedRef.current) return;
+                    const rows =
+                      routedType === 'receipt'
+                        ? buildLocalProcessingReceiptBatch(dates, seriesGroupId)
+                        : buildLocalProcessingInvoiceBatch(dates, seriesGroupId);
+                    replaceLoadingWithBatch(loadingCardId, routedType, rows, seriesGroupId);
+                  },
+                  onPlaceholders: (rows: Receipt[] | Invoice[]) => {
+                    if (!mountedRef.current) return;
+                    replaceLoadingWithBatch(loadingCardId, routedType, rows, seriesGroupId);
+                  },
+                  onItemReady: (index: number, row: Receipt | Invoice, allRows: Array<Receipt | Invoice>) => {
+                    if (!mountedRef.current) return;
+                    patchSeriesBatchItem(seriesGroupId, routedType, index, row, allRows);
+                  },
+                };
+                const result =
+                  routedType === 'receipt'
+                    ? await processExpenseSeriesFromText(combinedText, pendingSeries.draft, hooks)
+                    : await processIncomeSeriesFromText(combinedText, pendingSeries.draft, hooks);
+                await applySeriesProcessResult({
+                  loadingCardId,
+                  voucherType: routedType,
+                  logType: 'text',
+                  prompt: text,
+                  combinedText,
+                  originalText: pendingSeries.originalText,
+                  result,
+                  groupId: seriesGroupId,
+                });
+              } catch (err) {
+                const errText = err instanceof Error ? err.message : 'Recognition failed.';
+                if (!mountedRef.current) return;
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === loadingCardId
+                      ? { id: m.id, text: `❌ ${errText}`, isUser: false, timestamp: new Date() }
+                      : m,
+                  ),
+                );
+              }
+            })();
+            return;
+          }
           const pendingPatch = pendingPaymentPatchRef.current;
-          if (pendingPatch && /卡|账户|account|debit|credit|visa|mastercard/i.test(text)) {
+          if (pendingPatch && /用|卡|账户|account|pay|debit|credit|visa|cash|微信|支付宝/i.test(text)) {
             const patch = await applyExistingPaymentAccountPatch({
               topic: pendingPatch.topic,
               utterance: pendingPatch.utterance,
               accountHint: text,
+              startDate: pendingPatch.startDate,
+              endDate: pendingPatch.endDate,
+              receiptIds: pendingPatch.receiptIds,
             });
-            pendingPaymentPatchRef.current = patch.kind === 'need_account' ? pendingPatch : null;
+            pendingPaymentPatchRef.current = patch.kind === 'need_account'
+              ? { ...pendingPatch, receiptIds: patch.receiptIds.length ? patch.receiptIds : pendingPatch.receiptIds }
+              : null;
             const message = explainPaymentAccountPatch(patch, pendingPatch.utterance);
             await saveChatLog({
               voucherType: voucherType === 'unified' ? 'unified' : 'receipt',
@@ -3054,7 +3171,9 @@ function ChatToLogScreen(props: { voucherType?: VoucherLogType }) {
               startDate: plan.timeWindow.startDate,
               endDate: plan.timeWindow.endDate,
             });
-            pendingPaymentPatchRef.current = patch.kind === 'need_account' ? { utterance: planText, topic: plan.topic || planText } : null;
+            pendingPaymentPatchRef.current = patch.kind === 'need_account'
+              ? { utterance: planText, topic: plan.topic || planText, startDate: patch.startDate, endDate: patch.endDate, receiptIds: patch.receiptIds }
+              : null;
             const message = explainPaymentAccountPatch(patch, planText);
             await saveChatLog({
               voucherType: voucherType === 'unified' ? 'unified' : 'receipt',
@@ -3710,6 +3829,124 @@ function ChatToLogScreen(props: { voucherType?: VoucherLogType }) {
         } catch {
           voiceTranscript = '';
         }
+        if (pendingSeriesApplies(pendingVoice, voucherType)) {
+          voiceRoutedType = pendingVoice.voucherType;
+          if (isJustOneReply(voiceTranscript)) {
+            pendingSeriesClarificationRef.current = null;
+            if (voiceRoutedType === 'receipt') {
+              const receiptId = await createProcessingReceipt({ inputType: 'audio' });
+              await processReceiptFromTextInBackground(pendingVoice.originalText, receiptId);
+              const receipt = await getReceiptById(receiptId);
+              await saveChatLog({
+                receiptId,
+                voucherType: voucherType === 'unified' ? 'unified' : 'receipt',
+                type: 'audio',
+                modelName: 'gemini',
+                prompt: voiceTranscript || `Voice input (${duration}s)`,
+                response: '',
+                requestData: { rawText: voiceTranscript, justOneFrom: pendingVoice.originalText },
+                responseData: { receiptPreview: receipt },
+                success: Boolean(receipt),
+                attachmentUrl: audioUrl,
+              });
+              if (mountedRef.current) {
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === loadingCardId
+                      ? receipt
+                        ? { id: `voice-preview-${receiptId}`, text: '', isUser: false, timestamp: new Date(), receiptPreview: receipt }
+                        : { id: m.id, text: '❌ Recognition failed.', isUser: false, timestamp: new Date() }
+                      : m,
+                  ),
+                );
+              }
+            } else {
+              const invoiceId = await createProcessingInvoice({ inputType: 'audio' });
+              const updated = await processInvoiceFromTextInBackground(pendingVoice.originalText, invoiceId);
+              const invoice = updated ?? (await getInvoiceById(invoiceId));
+              await saveChatLog({
+                invoiceId,
+                voucherType: voucherType === 'unified' ? 'unified' : 'invoice',
+                type: 'audio',
+                modelName: 'gemini',
+                prompt: voiceTranscript || `Voice input (${duration}s)`,
+                response: '',
+                requestData: { rawText: voiceTranscript, justOneFrom: pendingVoice.originalText },
+                responseData: { invoicePreview: invoice },
+                success: Boolean(invoice),
+                attachmentUrl: audioUrl,
+              });
+              if (mountedRef.current) {
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === loadingCardId
+                      ? invoice
+                        ? { id: `voice-preview-${invoiceId}`, text: '', isUser: false, timestamp: new Date(), invoicePreview: invoice, voucherType: 'invoice' }
+                        : { id: m.id, text: '❌ Recognition failed.', isUser: false, timestamp: new Date() }
+                      : m,
+                  ),
+                );
+              }
+            }
+            setIsProcessing(false);
+            setRecordingDuration(0);
+            recordingDurationRef.current = 0;
+            return;
+          }
+          const combinedText = combineOriginalAndReply(pendingVoice.combinedText, voiceTranscript);
+          const seriesGroupId = `series-${Date.now()}`;
+          setIsProcessing(false);
+          setRecordingDuration(0);
+          recordingDurationRef.current = 0;
+          void (async () => {
+            try {
+              const hooks = {
+                onSeriesCount: (_count: number, dates: string[]) => {
+                  if (!mountedRef.current) return;
+                  const rows =
+                    voiceRoutedType === 'receipt'
+                      ? buildLocalProcessingReceiptBatch(dates, seriesGroupId)
+                      : buildLocalProcessingInvoiceBatch(dates, seriesGroupId);
+                  replaceLoadingWithBatch(loadingCardId, voiceRoutedType, rows, seriesGroupId);
+                },
+                onPlaceholders: (rows: Receipt[] | Invoice[]) => {
+                  if (!mountedRef.current) return;
+                  replaceLoadingWithBatch(loadingCardId, voiceRoutedType, rows, seriesGroupId);
+                },
+                onItemReady: (index: number, row: Receipt | Invoice, allRows: Array<Receipt | Invoice>) => {
+                  if (!mountedRef.current) return;
+                  patchSeriesBatchItem(seriesGroupId, voiceRoutedType, index, row, allRows);
+                },
+              };
+              const result =
+                voiceRoutedType === 'receipt'
+                  ? await processExpenseSeriesFromText(combinedText, pendingVoice.draft, hooks)
+                  : await processIncomeSeriesFromText(combinedText, pendingVoice.draft, hooks);
+              await applySeriesProcessResult({
+                loadingCardId,
+                voucherType: voiceRoutedType,
+                logType: 'audio',
+                prompt: voiceTranscript || `Voice input (${duration}s)`,
+                combinedText,
+                originalText: pendingVoice.originalText,
+                result,
+                attachmentUrl: audioUrl,
+                groupId: seriesGroupId,
+              });
+            } catch (err) {
+              const errText = err instanceof Error ? err.message : 'Recognition failed.';
+              if (!mountedRef.current) return;
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === loadingCardId
+                    ? { id: m.id, text: `❌ ${errText}`, isUser: false, timestamp: new Date() }
+                    : m,
+                ),
+              );
+            }
+          })();
+          return;
+        }
         const lockedSide = voucherType === 'receipt' ? 'expense' : voucherType === 'invoice' ? 'income' : null;
         const plan = resolvePlanTimeWindow(await planBookkeepingIntent(voiceTranscript, { lockedSide }));
         if (voucherType === 'unified' && plan.side === 'unknown') {
@@ -3733,7 +3970,9 @@ function ChatToLogScreen(props: { voucherType?: VoucherLogType }) {
             startDate: plan.timeWindow.startDate,
             endDate: plan.timeWindow.endDate,
           });
-          pendingPaymentPatchRef.current = patch.kind === 'need_account' ? { utterance: voiceTranscript, topic: plan.topic || voiceTranscript } : null;
+          pendingPaymentPatchRef.current = patch.kind === 'need_account'
+            ? { utterance: voiceTranscript, topic: plan.topic || voiceTranscript, startDate: patch.startDate, endDate: patch.endDate, receiptIds: patch.receiptIds }
+            : null;
           const message = explainPaymentAccountPatch(patch, voiceTranscript);
           await saveChatLog({
             voucherType: voucherType === 'unified' ? 'unified' : 'receipt',
@@ -4263,45 +4502,15 @@ function ChatToLogScreen(props: { voucherType?: VoucherLogType }) {
   if (isAiInventoryType && !showAiInventory) return null;
 
   const drawerAssistant = getAssistantInfo(voucherType);
-  const drawerTypeOptions = getChatToLogAllowedTypes(currentSpace);
   const drawerHeader = (
     <View style={drawerStyles.header}>
-      <Pressable
-        style={drawerStyles.headerAssistant}
-        onPress={() => setShowDrawerTypePicker((v) => !v)}
-      >
+      <View style={drawerStyles.headerAssistant}>
         <Image source={drawerAssistant.avatar} style={drawerStyles.headerAvatar} resizeMode="cover" />
         <View style={drawerStyles.headerNameBlock}>
-          <View style={drawerStyles.headerNicknameRow}>
-            <Text style={drawerStyles.headerNickname}>{drawerAssistant.nickname}</Text>
-            <Ionicons name="chevron-down" size={18} color="#636E72" />
-          </View>
+          <Text style={drawerStyles.headerNickname}>{drawerAssistant.nickname}</Text>
           <Text style={drawerStyles.headerRole}>{drawerAssistant.role}</Text>
         </View>
-      </Pressable>
-      {showDrawerTypePicker && (
-        <View style={drawerStyles.typePickerDropdown}>
-          {drawerTypeOptions.map((opt) => {
-            const optAssistant = getAssistantInfo(opt.value);
-            return (
-              <Pressable
-                key={opt.value}
-                style={[drawerStyles.typePickerItem, voucherType === opt.value && drawerStyles.typePickerItemActive]}
-                onPress={() => {
-                  router.replace(`/chat-to-log?type=${opt.value}&drawer=1`);
-                  setShowDrawerTypePicker(false);
-                }}
-              >
-                <Image source={optAssistant.avatar} style={drawerStyles.typePickerItemAvatar} resizeMode="cover" />
-                <View style={drawerStyles.typePickerItemTextBlock}>
-                  <Text style={[drawerStyles.typePickerItemText, voucherType === opt.value && drawerStyles.typePickerItemTextActive]}>{optAssistant.nickname}</Text>
-                  <Text style={[drawerStyles.typePickerItemRole, voucherType === opt.value && drawerStyles.typePickerItemRoleActive]}>{optAssistant.role}</Text>
-                </View>
-              </Pressable>
-            );
-          })}
-        </View>
-      )}
+      </View>
       <TouchableOpacity style={drawerStyles.closeButton} onPress={() => router.back()}>
         <Ionicons name="close" size={24} color="#2D3436" />
       </TouchableOpacity>
@@ -5457,38 +5666,6 @@ function ChatToLogScreen(props: { voucherType?: VoucherLogType }) {
                       </TouchableOpacity>
                     )}
                   </View>
-                  {isPanel && chatPanel && (() => {
-                    const typeOptions = getChatToLogAllowedTypes(currentSpace);
-                    const currentLabel = typeOptions.find(o => o.value === voucherType)?.label ?? typeOptions[0]?.label ?? 'Expenses';
-                    return (
-                      <View style={webInputBlockStyles.webTypeDropdownWrap} nativeID="chat-to-log-type-dropdown">
-                      <Pressable
-                        style={({ hovered }) => [webInputBlockStyles.webTypeDropdownTrigger, hovered && webInputBlockStyles.webTypeDropdownTriggerHover]}
-                        onPress={() => setShowTypeDropdown(v => !v)}
-                      >
-                        <Text style={webInputBlockStyles.webTypeDropdownLabel}>{currentLabel}</Text>
-                        <Ionicons name={showTypeDropdown ? 'chevron-up' : 'chevron-down'} size={16} color="#636E72" />
-                      </Pressable>
-                      {showTypeDropdown && (
-                        <View style={webInputBlockStyles.webTypeDropdownMenu}>
-                          {typeOptions.map((opt) => (
-                            <Pressable
-                              key={opt.value}
-                              style={({ hovered }) => [
-                                webInputBlockStyles.webTypeDropdownItem,
-                                voucherType === opt.value && webInputBlockStyles.webTypeDropdownItemActive,
-                                hovered && webInputBlockStyles.webTypeDropdownItemHover,
-                              ]}
-                              onPress={() => { chatPanel.setType(opt.value); setShowTypeDropdown(false); }}
-                            >
-                              <Text style={[webInputBlockStyles.webTypeDropdownItemText, voucherType === opt.value && webInputBlockStyles.webTypeDropdownItemTextActive]}>{opt.label}</Text>
-                            </Pressable>
-                          ))}
-                        </View>
-                      )}
-                      </View>
-                    );
-                  })()}
                 </View>
                 <TouchableOpacity
                   style={[styles.webSendButton, ((!inputText.trim() && stagedAttachmentFiles.length === 0) || isProcessing) && styles.sendButtonDisabled]}

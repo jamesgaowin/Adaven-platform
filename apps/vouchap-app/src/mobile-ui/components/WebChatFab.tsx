@@ -9,7 +9,6 @@ import {
   Platform,
   View,
   TextInput,
-  Pressable,
   Text,
   Image,
 } from 'react-native';
@@ -27,7 +26,7 @@ import {
   CHAT_STAGED_FILES_DISPLAY_MAX,
   chatStagedFilesOverflowLabel,
 } from '../lib/chat-staged-files-display';
-import { MAC_SCREENSHOT_CLIPBOARD_HINT, WEBCHAT_FAB_COMPOSER_NATIVE_ID } from '../lib/use-web-clipboard-image-paste';
+import { WEBCHAT_FAB_COMPOSER_NATIVE_ID, filesFromClipboardItems } from '../lib/use-web-clipboard-image-paste';
 
 /** 与嵌入式页面 `fabContainerWeb` 必须一致，否则折叠态与悬停展开态头像垂直位置错位 */
 export const WEB_CHAT_FAB_SIZE = 100;
@@ -60,7 +59,6 @@ export default function WebChatFab({ type = 'unified', variant = 'chat', embedde
   const setType = chatPanel?.setType;
   const setInitialStagedFiles = chatPanel?.setInitialStagedFiles;
   const [hovered, setHovered] = useState(false);
-  const [showTypeDropdown, setShowTypeDropdown] = useState(false);
   const [stagedAttachmentFiles, setStagedAttachmentFiles] = useState<StagedAttachmentFile[]>([]);
   const [currentSpace, setCurrentSpace] = useState<{ kind?: string } | null>(null);
   const leaveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -78,7 +76,6 @@ export default function WebChatFab({ type = 'unified', variant = 'chat', embedde
     contextType === 'unified'
       ? 'unified'
       : typeOptions.some((o) => o.value === contextType) ? contextType : (typeOptions[0]?.value ?? 'receipt');
-  const currentLabel = currentType === 'unified' ? 'Chat to log' : typeOptions.find((o) => o.value === currentType)?.label ?? 'Expenses';
 
   const pickImagesForSend = useCallback(async () => {
     try {
@@ -141,7 +138,6 @@ export default function WebChatFab({ type = 'unified', variant = 'chat', embedde
     leaveTimeoutRef.current = setTimeout(() => {
       leaveTimeoutRef.current = null;
       setHovered(false);
-      setShowTypeDropdown(false);
     }, LEAVE_DELAY_MS);
   }, [clearLeaveTimeout]);
 
@@ -149,17 +145,6 @@ export default function WebChatFab({ type = 'unified', variant = 'chat', embedde
     clearLeaveTimeout();
     setHovered(true);
   }, [clearLeaveTimeout]);
-
-  // 选单打开时：点击选单外区域收起（仅 Web）。须放在所有条件 return 之前，保证 hooks 顺序稳定
-  useEffect(() => {
-    if (Platform.OS !== 'web' || !showTypeDropdown) return;
-    const handler = (e: PointerEvent) => {
-      const el = document.getElementById('webchatfab-type-dropdown');
-      if (el && !el.contains(e.target as Node)) setShowTypeDropdown(false);
-    };
-    document.addEventListener('pointerdown', handler);
-    return () => document.removeEventListener('pointerdown', handler);
-  }, [showTypeDropdown]);
 
   if (Platform.OS !== 'web') return null;
   if (open) return null;
@@ -172,7 +157,6 @@ export default function WebChatFab({ type = 'unified', variant = 'chat', embedde
     openPanel(currentType);
     setStagedAttachmentFiles([]);
     setHovered(false);
-    setShowTypeDropdown(false);
   };
 
   // 悬停时展开输入栏，头像保持未触摸前位置（右下角）；点击后打开右栏、头像隐去
@@ -231,55 +215,51 @@ export default function WebChatFab({ type = 'unified', variant = 'chat', embedde
                 />
               </View>
             </TouchableOpacity>
-              <View style={[webInputBlockStyles.webInputActionsRow, styles.expandedActionsRowRight]}>
+            <View style={webInputBlockStyles.webInputActionsRow}>
               <View style={webInputBlockStyles.webInputActionsLeftGroup}>
                 <View style={webInputBlockStyles.webInputActionsLeft}>
                   <TouchableOpacity style={webInputBlockStyles.webActionIcon} onPress={pickImagesForSend}>
                     <Ionicons name="image" size={22} color="#636E72" />
                   </TouchableOpacity>
+                  <TouchableOpacity
+                    style={webInputBlockStyles.webActionIcon}
+                    onPress={async () => {
+                      try {
+                        const items = await navigator.clipboard.read();
+                        const files = await filesFromClipboardItems(items);
+                        if (!files.length) {
+                          showToast('No image in clipboard.', 'info');
+                          return;
+                        }
+                        const now = Date.now();
+                        setStagedAttachmentFiles((prev) => [
+                          ...prev,
+                          ...files.map((file, index) => ({
+                            id: `web-clip-${now}-${index}-${file.name}`,
+                            uri: file.uri,
+                            name: file.name,
+                          })),
+                        ]);
+                      } catch {
+                        showToast('Allow clipboard access, then paste again.', 'info');
+                      }
+                    }}
+                  >
+                    <Ionicons name="clipboard-outline" size={22} color="#636E72" />
+                  </TouchableOpacity>
                   <TouchableOpacity style={webInputBlockStyles.webActionIcon} onPress={pickFoldersForSend}>
                     <Ionicons name="folder-open-outline" size={22} color="#636E72" />
                   </TouchableOpacity>
                 </View>
-                <View style={webInputBlockStyles.webTypeDropdownWrap} nativeID="webchatfab-type-dropdown">
-                <Pressable
-                  style={({ hovered: h }) => [webInputBlockStyles.webTypeDropdownTrigger, h && webInputBlockStyles.webTypeDropdownTriggerHover]}
-                  onPress={() => setShowTypeDropdown(v => !v)}
-                >
-                  <Text style={webInputBlockStyles.webTypeDropdownLabel}>{currentLabel}</Text>
-                  <Ionicons name={showTypeDropdown ? 'chevron-up' : 'chevron-down'} size={16} color="#636E72" />
-                </Pressable>
-                {showTypeDropdown && (
-                  <View style={webInputBlockStyles.webTypeDropdownMenu}>
-                    {typeOptions.map((opt) => (
-                      <Pressable
-                        key={opt.value}
-                        style={({ hovered: h }) => [
-                          webInputBlockStyles.webTypeDropdownItem,
-                          currentType === opt.value && webInputBlockStyles.webTypeDropdownItemActive,
-                          h && webInputBlockStyles.webTypeDropdownItemHover,
-                        ]}
-                        onPress={() => { setType?.(opt.value); setShowTypeDropdown(false); }}
-                      >
-                        <Text style={[webInputBlockStyles.webTypeDropdownItemText, currentType === opt.value && webInputBlockStyles.webTypeDropdownItemTextActive]}>{opt.label}</Text>
-                      </Pressable>
-                    ))}
-                  </View>
-                )}
-                </View>
               </View>
+              <TouchableOpacity style={styles.sendButton} onPress={openFullPanel} activeOpacity={0.85}>
+                <Ionicons name="send" size={20} color="#fff" />
+              </TouchableOpacity>
             </View>
           </View>
           <Text style={webInputBlockStyles.webInputDisclaimer}>
-            AI Assistant may make mistakes. {MAC_SCREENSHOT_CLIPBOARD_HINT}
+            AI Assistant may make mistakes.
           </Text>
-        </View>
-        <View style={styles.expandedAvatarFixed} pointerEvents="none">
-          <Image
-            source={getAssistantInfo(currentType).avatar}
-            style={styles.expandedAvatarFixedImage}
-            resizeMode="cover"
-          />
         </View>
       </View>
     );
@@ -378,22 +358,12 @@ const styles = StyleSheet.create({
     elevation: 8,
   },
   expandedOuterInner: {},
-  expandedActionsRowRight: {
-    marginRight: FAB_RIGHT + FAB_SIZE + 8,
-  },
-  expandedAvatarFixed: {
-    position: 'absolute' as const,
-    right: FAB_RIGHT,
-    bottom: FAB_BOTTOM,
-    width: FAB_SIZE,
-    height: FAB_SIZE,
-    borderRadius: FAB_SIZE / 2,
-    overflow: 'hidden',
-    zIndex: 10,
-  },
-  expandedAvatarFixedImage: {
-    width: FAB_SIZE,
-    height: FAB_SIZE,
-    borderRadius: FAB_SIZE / 2,
+  sendButton: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: '#6C5CE7',
+    justifyContent: 'center',
+    alignItems: 'center',
   },
 });

@@ -822,7 +822,7 @@ export function isExistingPaymentPatchUtterance(text: string): boolean {
   const alreadyLogged = /之前记录|已经记录|已记录|记过|已有的|现有|之前的|recorded|already logged/i.test(raw);
   const sameAsBefore = /一样|相同|照旧|仍是|仍然|same as|still the same/i.test(raw);
   if (!mentionsPayment || !missingOrFill) return false;
-  return alreadyLogged || sameAsBefore || /新一年|这组|这些|这几笔/.test(raw);
+  return alreadyLogged || sameAsBefore || /新一年|这组|这些|这几笔|有一笔|补充为|补成/.test(raw);
 }
 
 export async function resolveExpenseHistoryReuse(
@@ -1298,9 +1298,9 @@ export async function planExpenseBackfill(opts: {
 }
 
 export type PaymentAccountPatchResult =
-  | { kind: 'updated'; count: number; accountName: string; topic: string; supplierName: string; amount: number; currency: string; startDate?: string; endDate?: string }
-  | { kind: 'already'; topic: string; count: number; startDate?: string; endDate?: string }
-  | { kind: 'need_account'; topic: string; count: number; accounts: Array<{ id: string; name: string }> }
+  | { kind: 'updated'; count: number; accountName: string; topic: string; supplierName: string; amount: number; currency: string; date?: string; startDate?: string; endDate?: string; receiptIds: string[] }
+  | { kind: 'already'; topic: string; count: number; startDate?: string; endDate?: string; receiptIds: string[] }
+  | { kind: 'need_account'; topic: string; count: number; accounts: Array<{ id: string; name: string }>; receiptIds: string[]; startDate?: string; endDate?: string; namedAccount?: string }
   | { kind: 'unresolved'; explanation: string };
 
 const PATCH_RECEIPT_SELECT = `
@@ -1311,12 +1311,24 @@ const PATCH_RECEIPT_SELECT = `
 `;
 
 /** Fill the payment account on already logged same-topic expenses. Does not create rows or change amounts. */
+export function extractStatedAccountName(text: string): string | null {
+  const raw = text || '';
+  const matched = raw.match(/(?:补充为|补成|改为|改成|换成|用|使用)\s*([^,，。!！?？\n]{2,40})/i);
+  if (!matched) return null;
+  const name = matched[1]
+    .replace(/(?:的)?(?:这个|那个)?(?:支付|付款)?账户.*$/i, '')
+    .replace(/(?:这张|这个)?卡.*$/i, '')
+    .trim();
+  return name.length >= 2 ? name : null;
+}
+
 export async function applyExistingPaymentAccountPatch(opts: {
   topic: string;
   utterance: string;
   accountHint?: string | null;
   startDate?: string | null;
   endDate?: string | null;
+  receiptIds?: string[] | null;
 }): Promise<PaymentAccountPatchResult> {
   const user = await getCurrentUser(true);
   const spaceId = user?.currentSpaceId || user?.spaceId || '';
@@ -1329,18 +1341,35 @@ export async function applyExistingPaymentAccountPatch(opts: {
   const parsed = parseSeriesDatesFromText(opts.utterance);
   const startDate = opts.startDate || parsed.startDate;
   const endDate = opts.endDate || parsed.endDate;
-  const { data, error } = await supabase
+  const namedAccount = extractStatedAccountName(opts.accountHint || '') || extractStatedAccountName(opts.utterance);
+  let query = supabase
     .from('receipts')
     .select(PATCH_RECEIPT_SELECT)
     .eq('space_id', spaceId)
-    .in('status', ['confirmed', 'pending'])
-    .gte('date', startDate || getLocalDateString(new Date(new Date().getFullYear() - 1, 0, 1)))
-    .lte('date', endDate || getLocalDateString(new Date(new Date().getFullYear() + 2, 11, 31)))
-    .order('date', { ascending: true })
-    .limit(80);
+    .in('status', ['confirmed', 'pending']);
+  if (opts.receiptIds?.length) {
+    query = query.in('id', opts.receiptIds);
+  } else {
+    query = query
+      .gte('date', startDate || getLocalDateString(new Date(new Date().getFullYear() - 1, 0, 1)))
+      .lte('date', endDate || getLocalDateString(new Date(new Date().getFullYear(), 11, 31)))
+      .order('date', { ascending: false })
+      .limit(80);
+  }
+  const { data, error } = await query;
   if (error) return { kind: 'unresolved', explanation: zh ? '查询已有记录失败。' : error.message };
 
-  const matched = ((data || []) as ReceiptRowLite[]).filter((row) => rowMatchesPatchTopic(row, opts));
+  const monthDay = mentionedMonthDay(opts.utterance);
+  const matched = ((data || []) as ReceiptRowLite[]).filter((row) => {
+    if (opts.receiptIds?.length) return true;
+    if (!rowMatchesPatchTopic(row, opts)) return false;
+    if (!startDate && !endDate && monthDay) {
+      const month = Number(String(row.date).slice(5, 7));
+      const day = Number(String(row.date).slice(8, 10));
+      return month === monthDay.month && day === monthDay.day;
+    }
+    return true;
+  });
   if (matched.length === 0) {
     const range = startDate && endDate ? (zh ? `${startDate} 至 ${endDate} ` : `${startDate} to ${endDate} `) : '';
     return {
@@ -1350,27 +1379,26 @@ export async function applyExistingPaymentAccountPatch(opts: {
   }
 
   const missing = matched.filter((row) => !row.account_id || !accountName(row));
-  if (missing.length === 0) return { kind: 'already', topic, count: matched.length, startDate: startDate || undefined, endDate: endDate || undefined };
+  const receiptIds = (missing.length ? missing : matched).map((row) => row.id);
+  if (missing.length === 0) {
+    return { kind: 'already', topic, count: matched.length, startDate: startDate || undefined, endDate: endDate || undefined, receiptIds };
+  }
 
   const cluster = newestMissingCluster(missing);
-  const targets = startDate && endDate ? missing : cluster.length ? cluster : missing;
-  const firstTargetDate = targets[0]?.date || startDate || '';
-  const { data: earlier } = await supabase
-    .from('receipts')
-    .select(PATCH_RECEIPT_SELECT)
-    .eq('space_id', spaceId)
-    .in('status', ['confirmed', 'pending'])
-    .lt('date', firstTargetDate)
-    .not('account_id', 'is', null)
-    .order('date', { ascending: false })
-    .limit(80);
-  const sourced = ((earlier || []) as ReceiptRowLite[]).filter((row) => row.account_id && accountName(row) && rowMatchesPatchTopic(row, opts));
-  const accountPool = sourced.length ? sourced : matched.filter((row) => row.account_id && accountName(row) && !targets.some((target) => target.id === row.id));
-  const accounts = uniqueAccounts(accountPool);
-  const hinted = opts.accountHint ? matchAccountHint(accounts, opts.accountHint) : null;
-  const chosen = hinted || (accounts.length === 1 ? accounts[0] : null);
+  const targets = opts.receiptIds?.length || (startDate && endDate) || monthDay ? missing : cluster.length ? cluster : missing;
+  const accounts = namedAccount ? await findAccountsByName(spaceId, namedAccount) : [];
+  const chosen = accounts.length === 1 ? accounts[0] : null;
   if (!chosen) {
-    return { kind: 'need_account', topic, count: targets.length, accounts };
+    return {
+      kind: 'need_account',
+      topic,
+      count: targets.length,
+      accounts,
+      receiptIds: targets.map((row) => row.id),
+      startDate: startDate || undefined,
+      endDate: endDate || undefined,
+      namedAccount: namedAccount || undefined,
+    };
   }
 
   let updated = 0;
@@ -1394,14 +1422,54 @@ export async function applyExistingPaymentAccountPatch(opts: {
     supplierName: entityName(sample),
     amount: Number(sample.total_amount) || 0,
     currency: sample.currency || '',
+    date: sample.date,
     startDate: startDate || undefined,
     endDate: endDate || undefined,
+    receiptIds: targets.map((row) => row.id),
   };
 }
 
+function mentionedMonthDay(text: string): { month: number; day: number } | null {
+  const matched = (text || '').match(/(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]/);
+  if (!matched) return null;
+  const month = Number(matched[1]);
+  const day = Number(matched[2]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return { month, day };
+}
+
+async function findAccountsByName(spaceId: string, hint: string): Promise<Array<{ id: string; name: string }>> {
+  const needle = normalizeHint(hint);
+  if (needle.length < 2) return [];
+  const { data, error } = await supabase
+    .from('accounts')
+    .select('id, name')
+    .eq('space_id', spaceId)
+    .is('merged_into_id', null)
+    .limit(100);
+  if (error || !data) return [];
+  const rows = data as Array<{ id: string; name: string }>;
+  const exact = rows.filter((account) => normalizeHint(account.name) === needle);
+  if (exact.length) return exact;
+  return rows.filter((account) => normalizeHint(account.name).includes(needle));
+}
+
 function rowMatchesPatchTopic(row: ReceiptRowLite, opts: { topic: string; utterance: string }): boolean {
-  const blob = `${entityName(row)} ${itemNamesBlob(row)}`;
-  return candidateMatchesUtteranceTopic(opts.utterance || opts.topic, blob);
+  const blob = normalizeHint(`${entityName(row)} ${itemNamesBlob(row)}`);
+  const needles = patchTopicNeedles(opts.topic, opts.utterance);
+  if (!needles.length) return false;
+  return needles.some((needle) => blob.includes(needle));
+}
+
+function patchTopicNeedles(topic: string, utterance: string): string[] {
+  const stated = extractStatedAccountName(utterance);
+  const source = `${topic} ${utterance}`.replace(stated || '', ' ');
+  const latin = (source.match(/[a-z][a-z0-9]{2,}/gi) || []).map((word) => word.toLowerCase());
+  const cjk = source.match(/[\u4e00-\u9fff]{2,8}/g) || [];
+  const stop = /支付|账户|付款|记账|没有|记录|补充|补成|这笔|一个|月|日|google|pay|card|cash/;
+  return [...new Set([...latin, ...cjk.map((word) => word.toLowerCase())])]
+    .map((word) => normalizeHint(word))
+    .filter((word) => word.length >= 2 && !stop.test(word));
 }
 
 function shortPatchTopic(topic: string, utterance: string, zh: boolean): string {
@@ -1461,28 +1529,30 @@ function matchAccountHint(accounts: Array<{ id: string; name: string }>, hint: s
 export function explainPaymentAccountPatch(result: PaymentAccountPatchResult, utterance: string): string {
   const zh = /[\u4e00-\u9fff]/.test(utterance || '');
   if (result.kind === 'updated') {
-    const money = result.amount > 0 ? `${result.currency ? `${result.currency} ` : ''}${result.amount.toFixed(2)}` : '';
     const who = result.supplierName || result.topic;
+    const when = result.date ? (zh ? `${result.date} 的` : `${result.date} `) : '';
     return zh
-      ? `已为${who}的${result.topic}补上支付账户 ${result.accountName}，共 ${result.count} 笔${money ? `，每笔 ${money}` : ''}。金额和日期没有改。`
-      : `Filled ${result.accountName} onto ${result.count} existing ${result.topic} record(s)${who ? ` for ${who}` : ''}${money ? `, ${money} each` : ''}. Amounts and dates were left unchanged.`;
+      ? `已为${when}${who}补上支付账户 ${result.accountName}。`
+      : `Filled ${result.accountName} onto ${when}${who}.`;
   }
   if (result.kind === 'already') {
-    const range = result.startDate && result.endDate ? (zh ? `${result.startDate} 至 ${result.endDate} 的` : `${result.startDate} to ${result.endDate} `) : '';
     return zh
-      ? `${range}${result.count} 笔${result.topic}都已经有支付账户，没有需要补充的记录。`
-      : `${result.count} ${range}${result.topic} records already have a payment account.`;
+      ? `这 ${result.count} 笔${result.topic}已经有支付账户。`
+      : `These ${result.count} ${result.topic} records already have a payment account.`;
   }
   if (result.kind === 'need_account') {
-    if (result.accounts.length === 0) {
+    if (result.namedAccount && result.accounts.length === 0) {
       return zh
-        ? `找到 ${result.count} 笔没有支付账户的${result.topic}，但历史记录里没有可沿用的账户。要补哪一张卡？`
-        : `Found ${result.count} ${result.topic} records without a payment account, and no earlier account to copy. Which card should be used?`;
+        ? `找到 ${result.count} 笔没有支付账户的${result.topic}，但没有名为「${result.namedAccount}」的账户。`
+        : `Found ${result.count} ${result.topic} records without a payment account, but no account named "${result.namedAccount}".`;
     }
-    const names = result.accounts.map((account) => account.name).join(zh ? '、' : ', ');
+    if (result.accounts.length > 1) {
+      const names = result.accounts.map((account) => account.name).join(zh ? '、' : ', ');
+      return zh ? `「${result.namedAccount}」对应多个账户：${names}。要用哪一个？` : `"${result.namedAccount}" matches more than one account: ${names}. Which one?`;
+    }
     return zh
-      ? `找到 ${result.count} 笔没有支付账户的${result.topic}。历史里有多张卡：${names}。要用哪一张？`
-      : `Found ${result.count} ${result.topic} records without a payment account. Earlier cards: ${names}. Which one should be used?`;
+      ? `找到 ${result.count} 笔没有支付账户的${result.topic}。要补成哪个账户？`
+      : `Found ${result.count} ${result.topic} records without a payment account. Which account should be used?`;
   }
   return result.explanation;
 }

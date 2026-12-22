@@ -127,7 +127,7 @@ function defaultChatOpen(pathname: string | null): boolean {
   // 费用、收入、库存列表页：默认打开右栏（Line items 除外：表格占宽，默认关闭右栏）
   if (pathname === '/receipts' || pathname.startsWith('/receipts/')) return true;
   if (pathname === '/invoices' || pathname.startsWith('/invoices/')) return true;
-  if ((pathname === '/' || pathname === '/index') && isVouchap) return true;
+  if (pathname === '/' || pathname === '/index') return false;
   // Clients 模块：默认打开右栏（Cody）
   if (pathname === '/firm/clients' || pathname.startsWith('/firm/clients/') || pathname.startsWith('/firm/client/')) return true;
   // 其他页面默认关闭
@@ -580,7 +580,10 @@ textarea:focus-within {
         <ChatPanelErrorBoundary
           resetKey={`${pathnameForType ?? ''}:${chatTypeFromPathname(pathnameForType) ?? chatType ?? 'receipt'}`}
         >
-          <WebChatPanel effectiveType={chatTypeFromPathname(pathnameForType) ?? chatType ?? 'unified'} />
+          <WebChatPanel
+            effectiveType={chatTypeFromPathname(pathnameForType) ?? chatType ?? 'unified'}
+            floating={pathnameForType === '/' || pathnameForType === '/index'}
+          />
         </ChatPanelErrorBoundary>
       )}
       {showSidebar && !chatDisabled && !chatOpen && isDesktopWeb && pathname !== '/chat-to-log' && !pathname?.startsWith('/receipts') && !pathname?.startsWith('/receipt-items') && !pathname?.startsWith('/invoices') && !pathname?.startsWith('/receipt-details') && !pathname?.startsWith('/invoice-details') && !pathname?.startsWith('/inbound-details') && !pathname?.startsWith('/outbound-details') && !isSettingsPage(pathname ?? '') && (
@@ -606,6 +609,7 @@ const styles = StyleSheet.create({
   },
   webRow: {
     flexDirection: 'row',
+    position: 'relative',
   },
   mainArea: {
     flex: 1,
